@@ -201,7 +201,7 @@ class TerminalManager private constructor(
             _ubuntuRuntimeState.value = it
         }
 
-    private fun configuredTerminalType(): TerminalType =
+    private suspend fun configuredTerminalType(): TerminalType =
         if (sshConfigManager.getConfig() != null && sshConfigManager.isEnabled()) {
             TerminalType.SSH
         } else {
