@@ -43,6 +43,7 @@ import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
 import com.ai.assistance.operit.terminal.TerminalEnv
 import com.ai.assistance.operit.terminal.TerminalManager
+import com.ai.assistance.operit.terminal.data.UbuntuRuntimePhase
 import com.ai.assistance.operit.terminal.ui.SetupScreen
 import com.ai.assistance.operit.terminal.ui.TerminalHome
 import com.ai.assistance.operit.terminal.ui.SettingsScreen
@@ -86,13 +87,15 @@ fun TerminalScreen(
     }
 
     LaunchedEffect(Unit) {
-        val sharedPreferences = context.getSharedPreferences("terminal_prefs", Context.MODE_PRIVATE)
-        val isFirstLaunch = sharedPreferences.getBoolean("is_first_launch", true)
-        startDestination = when {
-            env.forceShowSetup -> TerminalRoutes.SETUP_ROUTE
-            isFirstLaunch -> TerminalRoutes.SETUP_ROUTE
-            else -> TerminalRoutes.TERMINAL_HOME_ROUTE
-        }
+        startDestination =
+            if (
+                env.forceShowSetup &&
+                    env.ubuntuRuntimeState.phase == UbuntuRuntimePhase.RUNNING
+            ) {
+                TerminalRoutes.SETUP_ROUTE
+            } else {
+                TerminalRoutes.TERMINAL_HOME_ROUTE
+            }
         
         if (checkUpdatesOnEnter) {
             coroutineScope.launch {
@@ -155,6 +158,16 @@ fun TerminalScreen(
             navController.navigate(startDestination!!) {
                 popUpTo(TerminalRoutes.TERMINAL_HOME_ROUTE) { inclusive = true }
             }
+        }
+    }
+
+    LaunchedEffect(env.forceShowSetup, env.ubuntuRuntimeState.phase) {
+        if (
+            env.forceShowSetup &&
+                env.ubuntuRuntimeState.phase == UbuntuRuntimePhase.RUNNING &&
+                navController.currentBackStackEntry?.destination?.route != TerminalRoutes.SETUP_ROUTE
+        ) {
+            navController.navigate(TerminalRoutes.SETUP_ROUTE)
         }
     }
 }

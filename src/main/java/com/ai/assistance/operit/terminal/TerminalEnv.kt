@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.ai.assistance.operit.terminal.data.TerminalSessionData
+import com.ai.assistance.operit.terminal.data.UbuntuRuntimeState
 import kotlinx.coroutines.launch
 import android.util.Log
 import com.ai.assistance.operit.terminal.view.domain.ansi.AnsiTerminalEmulator
@@ -20,6 +21,7 @@ class TerminalEnv(
     currentDirectoryState: State<String>,
     isFullscreenState: State<Boolean>,
     terminalEmulatorState: State<AnsiTerminalEmulator>,
+    ubuntuRuntimeState: State<UbuntuRuntimeState>,
     private val terminalManager: TerminalManager,
     val forceShowSetup: Boolean = false
 ) {
@@ -28,6 +30,7 @@ class TerminalEnv(
     val currentDirectory by currentDirectoryState
     val isFullscreen by isFullscreenState
     val terminalEmulator by terminalEmulatorState
+    val ubuntuRuntimeState by ubuntuRuntimeState
 
     var command by mutableStateOf("")
 
@@ -59,6 +62,18 @@ class TerminalEnv(
     }
 
     fun onInterrupt() = terminalManager.sendInterruptSignal()
+    fun onStartUbuntu() {
+        terminalManager.coroutineScope.launch {
+            terminalManager.startUbuntu()
+        }
+    }
+
+    fun onStopUbuntu() {
+        terminalManager.coroutineScope.launch {
+            terminalManager.stopUbuntu()
+        }
+    }
+
     fun onNewSession() {
         // 在terminalManager的协程作用域中异步创建会话
         terminalManager.coroutineScope.launch {
@@ -85,6 +100,7 @@ fun rememberTerminalEnv(terminalManager: TerminalManager, forceShowSetup: Boolea
     val isFullscreenState = terminalManager.isFullscreen.collectAsState(initial = false)
     val placeholderEmulator = remember { AnsiTerminalEmulator(screenWidth = 1, screenHeight = 1, historySize = 0) }
     val terminalEmulatorState = terminalManager.terminalEmulator.collectAsState(initial = placeholderEmulator)
+    val ubuntuRuntimeState = terminalManager.ubuntuRuntimeState.collectAsState()
 
     return remember(terminalManager, forceShowSetup) {
         TerminalEnv(
@@ -93,8 +109,9 @@ fun rememberTerminalEnv(terminalManager: TerminalManager, forceShowSetup: Boolea
             currentDirectoryState = currentDirectoryState,
             isFullscreenState = isFullscreenState,
             terminalEmulatorState = terminalEmulatorState,
+            ubuntuRuntimeState = ubuntuRuntimeState,
             terminalManager = terminalManager,
             forceShowSetup = forceShowSetup
         )
     }
-} 
+}

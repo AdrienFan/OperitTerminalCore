@@ -4,6 +4,7 @@ import android.content.Context
 import android.graphics.Typeface
 import android.os.Build
 import android.view.inputmethod.InputMethodManager
+import android.widget.Toast
 import androidx.annotation.RequiresApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -46,6 +47,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ai.assistance.operit.terminal.data.CommandHistoryItem
+import com.ai.assistance.operit.terminal.data.UbuntuRuntimePhase
+import com.ai.assistance.operit.terminal.data.UbuntuRuntimeState
 import com.ai.assistance.operit.terminal.view.canvas.CanvasTerminalOutput
 import com.ai.assistance.operit.terminal.view.canvas.CanvasTerminalScreen
 import com.ai.assistance.operit.terminal.view.canvas.RenderConfig
@@ -304,24 +307,30 @@ fun TerminalHome(
                 modifier = Modifier
                     .fillMaxSize()
             ) {
-                // 终端输出区域
-                CanvasTerminalScreen(
-                    emulator = env.terminalEmulator,
-                    modifier = Modifier.weight(1f),
-                    config = fontConfig,
-                    pty = currentPty,
-                    imeAnimationOffsetPx = fullscreenImeBottomPx,
-                    committedImeBottomInsetPx = committedFullscreenImeBottomPx,
-                    onInput = { sendDirectInput(it) },
-                    sessionId = env.currentSessionId,
-                    onScrollOffsetChanged = { id, offset -> env.saveScrollOffset(id, offset) },
-                    getScrollOffset = { id -> env.getScrollOffset(id) },
-                    tabs = tabItems,
-                    currentTabId = env.currentSessionId,
-                    onTabClick = env::onSwitchSession,
-                    onTabClose = onTabCloseRequest,
-                    onNewTab = env::onNewSession
-                )
+                if (env.ubuntuRuntimeState.phase == UbuntuRuntimePhase.RUNNING) {
+                    CanvasTerminalScreen(
+                        emulator = env.terminalEmulator,
+                        modifier = Modifier.weight(1f),
+                        config = fontConfig,
+                        pty = currentPty,
+                        imeAnimationOffsetPx = fullscreenImeBottomPx,
+                        committedImeBottomInsetPx = committedFullscreenImeBottomPx,
+                        onInput = { sendDirectInput(it) },
+                        sessionId = env.currentSessionId,
+                        onScrollOffsetChanged = { id, offset -> env.saveScrollOffset(id, offset) },
+                        getScrollOffset = { id -> env.getScrollOffset(id) },
+                        tabs = tabItems,
+                        currentTabId = env.currentSessionId,
+                        onTabClick = env::onSwitchSession,
+                        onTabClose = onTabCloseRequest,
+                        onNewTab = env::onNewSession
+                    )
+                } else {
+                    UbuntuRuntimePanel(
+                        runtimeState = env.ubuntuRuntimeState,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
 
                 Box(
                     modifier =
@@ -349,7 +358,12 @@ fun TerminalHome(
                         .navigationBarsPadding()
             ) {
                 // Canvas输出区域（占满剩余空间）
-                if (isDirectInputMode) {
+                if (env.ubuntuRuntimeState.phase != UbuntuRuntimePhase.RUNNING) {
+                    UbuntuRuntimePanel(
+                        runtimeState = env.ubuntuRuntimeState,
+                        modifier = Modifier.weight(1f)
+                    )
+                } else if (isDirectInputMode) {
                     // 直接输入模式：使用与全屏相同的 CanvasTerminalScreen，点击画布时由 CanvasTerminalView 自己弹出输入法
                     CanvasTerminalScreen(
                         emulator = env.terminalEmulator,
@@ -406,6 +420,9 @@ fun TerminalHome(
                         padding = padding,
                         onNavigateToSetup = onNavigateToSetup,
                         onNavigateToSettings = onNavigateToSettings,
+                        runtimeState = env.ubuntuRuntimeState,
+                        onStartUbuntu = env::onStartUbuntu,
+                        onStopUbuntu = env::onStopUbuntu,
                         isDirectInputMode = isDirectInputMode,
                         showVirtualKeyboard = showVirtualKeyboard,
                         onToggleVirtualKeyboard = { showVirtualKeyboard = !showVirtualKeyboard },
@@ -413,7 +430,10 @@ fun TerminalHome(
                     )
 
                     // 当前输入行：直接输入映射模式下隐藏（按图示仅保留工具栏右侧快捷按钮）
-                    if (!isDirectInputMode) {
+                    if (
+                        !isDirectInputMode &&
+                            env.ubuntuRuntimeState.phase == UbuntuRuntimePhase.RUNNING
+                    ) {
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -592,6 +612,61 @@ private fun rememberSettledImeBottomPx(targetBottomPx: Int, settleDelayMs: Long 
 }
 
 @Composable
+private fun UbuntuRuntimePanel(
+    runtimeState: UbuntuRuntimeState,
+    modifier: Modifier = Modifier
+) {
+    val context = LocalContext.current
+    val statusText =
+        when (runtimeState.phase) {
+            UbuntuRuntimePhase.STOPPED ->
+                context.getString(com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_stopped_message)
+            UbuntuRuntimePhase.STARTING ->
+                context.getString(com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_starting_message)
+            UbuntuRuntimePhase.RUNNING ->
+                context.getString(com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_running_message)
+            UbuntuRuntimePhase.STOPPING ->
+                context.getString(com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_stopping_message)
+            UbuntuRuntimePhase.ERROR ->
+                runtimeState.error
+                    ?: context.getString(com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_error_message)
+        }
+
+    Box(
+        modifier = modifier.fillMaxWidth(),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp),
+            modifier = Modifier.padding(24.dp)
+        ) {
+            Text(
+                text = context.getString(com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_title),
+                color = Color.White,
+                fontSize = 22.sp,
+                fontWeight = FontWeight.SemiBold
+            )
+            Text(
+                text = statusText,
+                color = if (runtimeState.phase == UbuntuRuntimePhase.ERROR) Color(0xFFFF8A80) else Color.Gray,
+                fontSize = 15.sp
+            )
+            if (
+                runtimeState.phase == UbuntuRuntimePhase.STARTING ||
+                    runtimeState.phase == UbuntuRuntimePhase.STOPPING
+            ) {
+                CircularProgressIndicator(
+                    modifier = Modifier.size(28.dp),
+                    strokeWidth = 3.dp,
+                    color = Color(0xFF3D7EFF)
+                )
+            }
+        }
+    }
+}
+
+@Composable
 private fun TerminalToolbar(
     onInterrupt: () -> Unit,
     onSendCommand: (String) -> Unit,
@@ -599,12 +674,26 @@ private fun TerminalToolbar(
     padding: androidx.compose.ui.unit.Dp,
     onNavigateToSetup: () -> Unit,
     onNavigateToSettings: () -> Unit,
+    runtimeState: UbuntuRuntimeState,
+    onStartUbuntu: () -> Unit,
+    onStopUbuntu: () -> Unit,
     isDirectInputMode: Boolean,
     showVirtualKeyboard: Boolean,
     onToggleVirtualKeyboard: () -> Unit,
     onToggleInputMode: () -> Unit
 ) {
     val context = LocalContext.current
+    val runtimeActionText =
+        when (runtimeState.phase) {
+            UbuntuRuntimePhase.STOPPED -> com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_start
+            UbuntuRuntimePhase.STARTING -> com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_starting
+            UbuntuRuntimePhase.RUNNING -> com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_stop
+            UbuntuRuntimePhase.STOPPING -> com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_stopping
+            UbuntuRuntimePhase.ERROR -> com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_retry
+        }
+    val runtimeActionEnabled =
+        runtimeState.phase != UbuntuRuntimePhase.STARTING &&
+            runtimeState.phase != UbuntuRuntimePhase.STOPPING
     Surface(
         modifier = Modifier.fillMaxWidth(),
         color = Color(0xFF1A1A1A),
@@ -617,7 +706,10 @@ private fun TerminalToolbar(
             horizontalArrangement = Arrangement.spacedBy(padding * 0.5f),
             verticalAlignment = Alignment.CenterVertically
         ) {
-            if (!isDirectInputMode) {
+            if (
+                !isDirectInputMode &&
+                    runtimeState.phase == UbuntuRuntimePhase.RUNNING
+            ) {
                 // Ctrl+C 中断按钮
                 Surface(
                     modifier = Modifier.clickable { onInterrupt() },
@@ -656,9 +748,52 @@ private fun TerminalToolbar(
 
             Spacer(Modifier.weight(1f))
 
+            Surface(
+                modifier =
+                    Modifier.clickable(enabled = runtimeActionEnabled) {
+                        if (runtimeState.phase == UbuntuRuntimePhase.RUNNING) {
+                            onStopUbuntu()
+                        } else {
+                            onStartUbuntu()
+                        }
+                    },
+                color =
+                    when (runtimeState.phase) {
+                        UbuntuRuntimePhase.RUNNING -> Color(0xFF7A3434)
+                        UbuntuRuntimePhase.ERROR -> Color(0xFF6D4C41)
+                        UbuntuRuntimePhase.STARTING,
+                        UbuntuRuntimePhase.STOPPING -> Color(0xFF303030)
+                        UbuntuRuntimePhase.STOPPED -> Color(0xFF245B3A)
+                    },
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Text(
+                    text = context.getString(runtimeActionText),
+                    color = if (runtimeActionEnabled) Color.White else Color.Gray,
+                    fontFamily = FontFamily.Default,
+                    fontSize = fontSize,
+                    fontWeight = FontWeight.Medium,
+                    modifier =
+                        Modifier.padding(
+                            horizontal = padding * 0.75f,
+                            vertical = padding * 0.4f
+                        )
+                )
+            }
+
             // 环境配置按钮
             Surface(
-                modifier = Modifier.clickable { onNavigateToSetup() },
+                modifier = Modifier.clickable {
+                    if (runtimeState.phase == UbuntuRuntimePhase.RUNNING) {
+                        onNavigateToSetup()
+                    } else {
+                        Toast.makeText(
+                            context,
+                            context.getString(com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_start_first),
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                },
                 color = Color(0xFF4A4A4A),
                 shape = RoundedCornerShape(6.dp)
             ) {

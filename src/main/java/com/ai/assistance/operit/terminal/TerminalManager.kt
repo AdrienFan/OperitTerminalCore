@@ -11,10 +11,12 @@ import kotlinx.coroutines.launch
 import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.map
 import com.ai.assistance.operit.terminal.data.TerminalState
 import com.ai.assistance.operit.terminal.data.CommandHistoryItem
@@ -29,6 +31,9 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.sync.withLock
 import com.ai.assistance.operit.terminal.data.PackageManagerType
 import com.ai.assistance.operit.terminal.data.SessionInitState
+import com.ai.assistance.operit.terminal.data.UBUNTU_STOPPED_ERROR
+import com.ai.assistance.operit.terminal.data.UbuntuRuntimePhase
+import com.ai.assistance.operit.terminal.data.UbuntuRuntimeState
 import com.ai.assistance.operit.terminal.utils.SourceManager
 import com.ai.assistance.operit.terminal.utils.SSHConfigManager
 import com.ai.assistance.operit.terminal.utils.SSHDServerManager
@@ -49,6 +54,7 @@ class TerminalManager private constructor(
 ) {
     internal val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val envInitMutex = Mutex()
+    private val ubuntuLifecycleMutex = Mutex()
     private var isEnvInitialized = false
 
     private val filesDir: File = context.filesDir
@@ -95,6 +101,9 @@ class TerminalManager private constructor(
     private val _directoryChangeEvents = MutableSharedFlow<SessionDirectoryEvent>()
     val directoryChangeEvents: SharedFlow<SessionDirectoryEvent> = _directoryChangeEvents.asSharedFlow()
 
+    private val _ubuntuRuntimeState = MutableStateFlow(UbuntuRuntimeState())
+    val ubuntuRuntimeState: StateFlow<UbuntuRuntimeState> = _ubuntuRuntimeState.asStateFlow()
+
     // 暴露会话管理器的状态
     val terminalState: StateFlow<TerminalState> = sessionManager.state
 
@@ -122,29 +131,82 @@ class TerminalManager private constructor(
         private const val MAX_HISTORY_ITEMS = 500
         private const val MAX_OUTPUT_LINES_PER_ITEM = 1000
         private const val TERMINAL_ENTER = "\r"
+        private const val SESSION_INITIALIZATION_TIMEOUT_MS = 120_000L
     }
 
-    init {
-        // 在初始化时异步创建默认session
-        coroutineScope.launch {
+    fun currentUbuntuRuntimeState(): UbuntuRuntimeState = _ubuntuRuntimeState.value
+
+    suspend fun startUbuntu(): UbuntuRuntimeState =
+        ubuntuLifecycleMutex.withLock {
+            if (_ubuntuRuntimeState.value.phase == UbuntuRuntimePhase.RUNNING) {
+                return@withLock _ubuntuRuntimeState.value
+            }
+
+            if (configuredTerminalType() == TerminalType.SSH) {
+                return@withLock updateUbuntuRuntime(
+                    UbuntuRuntimePhase.ERROR,
+                    "Local Ubuntu cannot start while SSH terminal mode is enabled.",
+                    "Disable SSH terminal mode before starting Ubuntu."
+                )
+            }
+
+            updateUbuntuRuntime(UbuntuRuntimePhase.STARTING, "Ubuntu is starting.")
             try {
-                Log.d(TAG, "Creating default session...")
-                // 自动检测：如果有SSH配置则创建SSH会话，否则创建本地会话
-                val sshConfig = sshConfigManager.getConfig()
-                val isEnabled = sshConfigManager.isEnabled()
-                if (sshConfig != null && isEnabled) {
-                    Log.d(TAG, "Found SSH config, creating SSH session")
-                    createNewSession("SSH")
-                } else {
-                    Log.d(TAG, "No SSH config, creating local session")
-                    createNewSession("Local")
+                if (!initializeEnvironment()) {
+                    throw IllegalStateException("Ubuntu environment preparation failed.")
                 }
-                Log.d(TAG, "Default session created successfully")
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to create default session", e)
+                createNewSessionInternal(
+                    title = "Local",
+                    terminalType = TerminalType.LOCAL,
+                    allowDuringStart = true
+                )
+                updateUbuntuRuntime(UbuntuRuntimePhase.RUNNING, "Ubuntu is running.")
+            } catch (error: Exception) {
+                Log.e(TAG, "Failed to start Ubuntu runtime", error)
+                releaseRuntimeResources()
+                updateUbuntuRuntime(
+                    UbuntuRuntimePhase.ERROR,
+                    "Ubuntu failed to start.",
+                    error.message ?: "Unknown Ubuntu startup error."
+                )
             }
         }
-    }
+
+    suspend fun stopUbuntu(): UbuntuRuntimeState =
+        ubuntuLifecycleMutex.withLock {
+            if (_ubuntuRuntimeState.value.phase == UbuntuRuntimePhase.STOPPED) {
+                return@withLock _ubuntuRuntimeState.value
+            }
+
+            updateUbuntuRuntime(UbuntuRuntimePhase.STOPPING, "Ubuntu is stopping.")
+            try {
+                releaseRuntimeResources()
+                updateUbuntuRuntime(UbuntuRuntimePhase.STOPPED, "Ubuntu is stopped.")
+            } catch (error: Exception) {
+                Log.e(TAG, "Failed to stop Ubuntu runtime", error)
+                updateUbuntuRuntime(
+                    UbuntuRuntimePhase.ERROR,
+                    "Ubuntu failed to stop.",
+                    error.message ?: "Unknown Ubuntu stop error."
+                )
+            }
+        }
+
+    private fun updateUbuntuRuntime(
+        phase: UbuntuRuntimePhase,
+        detail: String,
+        error: String? = null
+    ): UbuntuRuntimeState =
+        UbuntuRuntimeState(phase = phase, detail = detail, error = error).also {
+            _ubuntuRuntimeState.value = it
+        }
+
+    private fun configuredTerminalType(): TerminalType =
+        if (sshConfigManager.getConfig() != null && sshConfigManager.isEnabled()) {
+            TerminalType.SSH
+        } else {
+            TerminalType.LOCAL
+        }
 
     /**
      * 创建新会话 - 同步等待初始化完成
@@ -154,14 +216,28 @@ class TerminalManager private constructor(
      */
     suspend fun createNewSession(
         title: String? = null
+    ): TerminalSessionData =
+        createNewSessionInternal(
+            title = title,
+            terminalType = configuredTerminalType(),
+            allowDuringStart = false
+        )
+
+    private suspend fun createNewSessionInternal(
+        title: String?,
+        terminalType: TerminalType,
+        allowDuringStart: Boolean
     ): TerminalSessionData {
-        // 自动检测终端类型
-        val terminalType = if (sshConfigManager.getConfig() != null && sshConfigManager.isEnabled()) {
-            TerminalType.SSH
-        } else {
-            TerminalType.LOCAL
+        if (terminalType == TerminalType.LOCAL) {
+            val phase = _ubuntuRuntimeState.value.phase
+            val runtimeAllowsSession =
+                phase == UbuntuRuntimePhase.RUNNING ||
+                    (allowDuringStart && phase == UbuntuRuntimePhase.STARTING)
+            if (!runtimeAllowsSession) {
+                throw IllegalStateException(UBUNTU_STOPPED_ERROR)
+            }
         }
-        
+
         val newSession = sessionManager.createNewSession(title, terminalType)
 
         // 异步初始化会话
@@ -170,22 +246,23 @@ class TerminalManager private constructor(
         }
 
         // 等待会话初始化完成
-        val success = withTimeoutOrNull(30000) { // 30秒超时
+        val initializedState = withTimeoutOrNull(SESSION_INITIALIZATION_TIMEOUT_MS) {
             terminalState.first { state ->
                 val session = state.sessions.find { it.id == newSession.id }
-                session?.initState == com.ai.assistance.operit.terminal.data.SessionInitState.READY
+                session == null || session.initState == SessionInitState.READY
             }
         }
 
-        if (success == null) {
-            Log.e(TAG, "Session initialization timeout for session: ${newSession.id}")
-            // 初始化失败，移除会话
+        val readySession = initializedState?.sessions?.find { it.id == newSession.id }
+
+        if (readySession?.initState != SessionInitState.READY) {
+            Log.e(TAG, "Session initialization failed or timed out for session: ${newSession.id}")
             sessionManager.closeSession(newSession.id)
-            throw Exception("Session initialization timeout")
+            throw IllegalStateException("Session initialization failed or timed out")
         }
 
         Log.d(TAG, "Session ${newSession.id} initialized successfully")
-        return sessionManager.getSession(newSession.id) ?: newSession
+        return readySession
     }
 
     /**
@@ -483,12 +560,14 @@ class TerminalManager private constructor(
                 }
             } catch (e: Exception) {
                 Log.e(TAG, "Error starting session", e)
+                sessionManager.closeSession(sessionId)
             }
         }
     }
 
     private fun handleTerminalSessionExit(sessionId: String, terminalSession: TerminalSession) {
-        if (sessionManager.getSession(sessionId) == null) {
+        val session = sessionManager.getSession(sessionId)
+        if (session == null) {
             return
         }
 
@@ -514,6 +593,16 @@ class TerminalManager private constructor(
         // 后续命令只会写入失效 writer 并等待一个永远不会到达的完成事件。下一次按名称创建时，
         // 会话管理器会启动新的会话。
         sessionManager.closeSession(sessionId)
+
+        if (
+            session.terminalType == TerminalType.LOCAL &&
+                _ubuntuRuntimeState.value.phase == UbuntuRuntimePhase.RUNNING &&
+                terminalState.value.sessions.none { it.terminalType == TerminalType.LOCAL }
+        ) {
+            coroutineScope.launch {
+                stopUbuntu()
+            }
+        }
     }
     
     /**
@@ -535,6 +624,21 @@ class TerminalManager private constructor(
             }
         }
         return terminalProvider!!
+    }
+
+    private suspend fun releaseRuntimeResources() {
+        val provider = providerMutex.withLock {
+            terminalProvider.also { terminalProvider = null }
+        }
+
+        provider?.disconnect()
+        sshdServerManager.stopServer()
+        sessionManager.cleanup()
+        activeSessions.values.forEach { session ->
+            runCatching { session.process.destroy() }
+        }
+        activeSessions.clear()
+        closingSessions.clear()
     }
 
     suspend fun initializeEnvironment(): Boolean {
@@ -1338,21 +1442,12 @@ $prootBindSetup
     }
 
     fun prepareForMaintenance() {
-        // 释放 provider 连接
         kotlinx.coroutines.runBlocking {
-            terminalProvider?.disconnect()
-            Log.d(TAG, "Disconnected terminal provider")
-            
-            // 停止SSHD服务器
-            sshdServerManager.stopServer()
-            Log.d(TAG, "Stopped SSHD server")
+            ubuntuLifecycleMutex.withLock {
+                releaseRuntimeResources()
+                updateUbuntuRuntime(UbuntuRuntimePhase.STOPPED, "Ubuntu is stopped.")
+            }
         }
-        terminalProvider = null
-        
-        activeSessions.keys.toList().forEach { sessionId ->
-            closeTerminalSession(sessionId)
-        }
-        sessionManager.cleanup()
         Log.d(TAG, "Prepared terminal manager for maintenance.")
     }
 
@@ -1367,6 +1462,18 @@ $prootBindSetup
         executorKey: String = "default",
         timeoutMs: Long = 120000L
     ): HiddenExecResult {
+        if (
+            configuredTerminalType() == TerminalType.LOCAL &&
+                _ubuntuRuntimeState.value.phase != UbuntuRuntimePhase.RUNNING
+        ) {
+            return HiddenExecResult(
+                output = "",
+                exitCode = -1,
+                state = HiddenExecResult.State.RUNTIME_STOPPED,
+                error = UBUNTU_STOPPED_ERROR
+            )
+        }
+
         val initialized = initializeEnvironment()
         if (!initialized) {
             return HiddenExecResult(

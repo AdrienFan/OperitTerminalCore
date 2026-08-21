@@ -24,6 +24,7 @@ import kotlinx.coroutines.withTimeoutOrNull
 import java.io.File
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * 本地终端提供者
@@ -41,7 +42,8 @@ class LocalTerminalProvider(
         val writer: java.io.BufferedWriter,
         val outputChannel: Channel<String>,
         val readJob: kotlinx.coroutines.Job,
-        val mutex: Mutex = Mutex()
+        val mutex: Mutex = Mutex(),
+        val activeProcessGroupId: AtomicLong = AtomicLong(-1L)
     )
 
     private val filesDir: File = context.filesDir
@@ -62,6 +64,7 @@ class LocalTerminalProvider(
         private const val END_MARKER_PREFIX = "__OPERIT_HIDDEN_END__:"
         private const val PID_MARKER_PREFIX = "__OPERIT_HIDDEN_PID__:"
         private const val HIDDEN_EXEC_CANCEL_SETTLE_TIMEOUT_MS = 3_000L
+        private const val NO_ACTIVE_PROCESS_GROUP = -1L
     }
 
     override suspend fun isConnected(): Boolean {
@@ -135,7 +138,7 @@ class LocalTerminalProvider(
             }
 
         return try {
-            withTimeout(timeoutMs) {
+            val result = withTimeout(timeoutMs) {
                 shell.mutex.withLock {
                     val token = UUID.randomUUID().toString()
                     Log.d(TAG, "Hidden exec command started: key=$executorKey token=$token timeoutMs=$timeoutMs command=${command.lineSequence().firstOrNull().orEmpty().take(200)}")
@@ -147,6 +150,8 @@ class LocalTerminalProvider(
                     collectHiddenExecResult(shell, token, timeoutMs)
                 }
             }
+            shell.activeProcessGroupId.set(NO_ACTIVE_PROCESS_GROUP)
+            result
         } catch (e: TimeoutCancellationException) {
             hiddenExecScope.launch {
                 closeHiddenExecShell(executorKey)
@@ -321,6 +326,9 @@ class LocalTerminalProvider(
                 } ?: break
             logHiddenExecChunk(shell.key, token, chunk)
             builder.append(chunk)
+            extractHiddenExecPid(builder.toString(), token)?.let { processGroupId ->
+                shell.activeProcessGroupId.set(processGroupId)
+            }
             if (builder.indexOf(endMarkerPrefix) >= 0) {
                 break
             }
@@ -432,6 +440,10 @@ class LocalTerminalProvider(
 
     private fun cancelHiddenExecCommand(rawOutput: String, token: String) {
         val pid = extractHiddenExecPid(rawOutput, token) ?: return
+        terminateHiddenExecProcessGroup(pid)
+    }
+
+    private fun terminateHiddenExecProcessGroup(pid: Long) {
         runCatching {
             Os.kill((-pid).toInt(), OsConstants.SIGTERM)
         }.onFailure { error ->
@@ -483,6 +495,11 @@ class LocalTerminalProvider(
     private suspend fun closeHiddenExecShell(executorKey: String) {
         hiddenExecShells.remove(executorKey)?.let { shell ->
             withContext(Dispatchers.IO) {
+                val activeProcessGroupId =
+                    shell.activeProcessGroupId.getAndSet(NO_ACTIVE_PROCESS_GROUP)
+                if (activeProcessGroupId > 0L) {
+                    terminateHiddenExecProcessGroup(activeProcessGroupId)
+                }
                 runCatching { shell.writer.close() }
                 runCatching { shell.process.destroy() }
                 runCatching { shell.readJob.cancel() }

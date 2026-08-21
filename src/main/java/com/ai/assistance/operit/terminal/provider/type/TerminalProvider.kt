@@ -20,7 +20,8 @@ data class HiddenExecResult(
         MISSING_END_MARKER,
         INVALID_EXIT_CODE,
         TIMEOUT,
-        EXECUTION_ERROR
+        EXECUTION_ERROR,
+        RUNTIME_STOPPED
     }
 
     val isOk: Boolean
@@ -117,4 +118,3 @@ enum class TerminalType {
      */
     ADB
 }
-
