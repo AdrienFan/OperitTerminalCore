@@ -140,6 +140,18 @@
     <string name="ubuntu_runtime_running_message">Ubuntu 正在运行。</string>
     <string name="ubuntu_runtime_stopping_message">正在关闭 Ubuntu 会话和后台执行器…</string>
     <string name="ubuntu_runtime_error_message">Ubuntu 运行时发生错误。</string>
+    <string name="ubuntu_idle_button">自动关闭</string>
+    <string name="ubuntu_idle_dialog_title">Ubuntu 空闲自动关闭</string>
+    <string name="ubuntu_idle_policy_label">关闭策略</string>
+    <string name="ubuntu_idle_keep_running">保持长时开机</string>
+    <string name="ubuntu_idle_minutes">%1$d 分钟无活动</string>
+    <string name="ubuntu_idle_custom">自定义</string>
+    <string name="ubuntu_idle_custom_minutes">自定义分钟数</string>
+    <string name="ubuntu_idle_custom_hint">请输入 1–1440 分钟</string>
+    <string name="ubuntu_idle_custom_error">时间必须在 1–1440 分钟之间</string>
+    <string name="ubuntu_idle_apply">应用</string>
+    <string name="ubuntu_idle_cancel">取消</string>
+    <string name="ubuntu_idle_safety_note">正在执行的命令和交互任务不会被自动关闭。</string>
     
     <!-- Additional new strings -->
     <string name="initializing">正在初始化...</string>

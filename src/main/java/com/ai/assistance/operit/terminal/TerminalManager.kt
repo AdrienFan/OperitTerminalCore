@@ -10,7 +10,10 @@ import java.nio.file.Files
 import kotlinx.coroutines.launch
 import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.MutableSharedFlow
@@ -25,6 +28,7 @@ import com.ai.assistance.operit.terminal.view.domain.OutputProcessor
 import java.util.UUID
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.flow.first
@@ -32,6 +36,8 @@ import kotlinx.coroutines.sync.withLock
 import com.ai.assistance.operit.terminal.data.PackageManagerType
 import com.ai.assistance.operit.terminal.data.SessionInitState
 import com.ai.assistance.operit.terminal.data.UBUNTU_STOPPED_ERROR
+import com.ai.assistance.operit.terminal.data.UbuntuIdleMode
+import com.ai.assistance.operit.terminal.data.UbuntuIdlePolicy
 import com.ai.assistance.operit.terminal.data.UbuntuRuntimePhase
 import com.ai.assistance.operit.terminal.data.UbuntuRuntimeState
 import com.ai.assistance.operit.terminal.utils.SourceManager
@@ -55,6 +61,7 @@ class TerminalManager private constructor(
     internal val coroutineScope = CoroutineScope(Dispatchers.IO + SupervisorJob())
     private val envInitMutex = Mutex()
     private val ubuntuLifecycleMutex = Mutex()
+    private val ubuntuIdleMonitorLock = Any()
     private var isEnvInitialized = false
 
     private val filesDir: File = context.filesDir
@@ -83,6 +90,7 @@ class TerminalManager private constructor(
         onCommandCompleted = { sessionId ->
             coroutineScope.launch {
                 processNextQueuedCommand(sessionId)
+                recordUbuntuActivity()
             }
         }
     )
@@ -103,6 +111,12 @@ class TerminalManager private constructor(
 
     private val _ubuntuRuntimeState = MutableStateFlow(UbuntuRuntimeState())
     val ubuntuRuntimeState: StateFlow<UbuntuRuntimeState> = _ubuntuRuntimeState.asStateFlow()
+    private val _ubuntuIdlePolicy = MutableStateFlow(loadUbuntuIdlePolicy())
+    val ubuntuIdlePolicy: StateFlow<UbuntuIdlePolicy> = _ubuntuIdlePolicy.asStateFlow()
+    private val activeHiddenUbuntuOperations = AtomicInteger(0)
+    @Volatile private var lastUbuntuActivityAtMillis = System.currentTimeMillis()
+    @Volatile private var ubuntuIdleMonitorGeneration = 0L
+    private var ubuntuIdleShutdownJob: Job? = null
 
     // 暴露会话管理器的状态
     val terminalState: StateFlow<TerminalState> = sessionManager.state
@@ -132,13 +146,30 @@ class TerminalManager private constructor(
         private const val MAX_OUTPUT_LINES_PER_ITEM = 1000
         private const val TERMINAL_ENTER = "\r"
         private const val SESSION_INITIALIZATION_TIMEOUT_MS = 120_000L
+        private const val KEY_UBUNTU_IDLE_MODE = "ubuntu_idle_mode"
+        private const val KEY_UBUNTU_IDLE_CUSTOM_MINUTES = "ubuntu_idle_custom_minutes"
+        private const val ACTIVE_WORK_RECHECK_MS = 1_000L
     }
 
     fun currentUbuntuRuntimeState(): UbuntuRuntimeState = _ubuntuRuntimeState.value
 
+    fun currentUbuntuIdlePolicy(): UbuntuIdlePolicy = _ubuntuIdlePolicy.value
+
+    fun updateUbuntuIdlePolicy(policy: UbuntuIdlePolicy): UbuntuIdlePolicy {
+        prefs.edit()
+            .putString(KEY_UBUNTU_IDLE_MODE, policy.mode.name)
+            .putInt(KEY_UBUNTU_IDLE_CUSTOM_MINUTES, policy.customMinutes)
+            .apply()
+        _ubuntuIdlePolicy.value = policy
+        lastUbuntuActivityAtMillis = System.currentTimeMillis()
+        restartUbuntuIdleMonitor()
+        return policy
+    }
+
     suspend fun startUbuntu(): UbuntuRuntimeState =
         ubuntuLifecycleMutex.withLock {
             if (_ubuntuRuntimeState.value.phase == UbuntuRuntimePhase.RUNNING) {
+                recordUbuntuActivity()
                 return@withLock _ubuntuRuntimeState.value
             }
 
@@ -161,6 +192,7 @@ class TerminalManager private constructor(
                     allowDuringStart = true
                 )
                 updateUbuntuRuntime(UbuntuRuntimePhase.RUNNING, "Ubuntu is running.")
+                recordUbuntuActivity()
             } catch (error: Exception) {
                 Log.e(TAG, "Failed to start Ubuntu runtime", error)
                 releaseRuntimeResources()
@@ -172,25 +204,29 @@ class TerminalManager private constructor(
             }
         }
 
-    suspend fun stopUbuntu(): UbuntuRuntimeState =
-        ubuntuLifecycleMutex.withLock {
-            if (_ubuntuRuntimeState.value.phase == UbuntuRuntimePhase.STOPPED) {
-                return@withLock _ubuntuRuntimeState.value
-            }
+    suspend fun stopUbuntu(): UbuntuRuntimeState {
+        cancelUbuntuIdleMonitor()
+        return ubuntuLifecycleMutex.withLock { stopUbuntuLocked() }
+    }
 
-            updateUbuntuRuntime(UbuntuRuntimePhase.STOPPING, "Ubuntu is stopping.")
-            try {
-                releaseRuntimeResources()
-                updateUbuntuRuntime(UbuntuRuntimePhase.STOPPED, "Ubuntu is stopped.")
-            } catch (error: Exception) {
-                Log.e(TAG, "Failed to stop Ubuntu runtime", error)
-                updateUbuntuRuntime(
-                    UbuntuRuntimePhase.ERROR,
-                    "Ubuntu failed to stop.",
-                    error.message ?: "Unknown Ubuntu stop error."
-                )
-            }
+    private suspend fun stopUbuntuLocked(): UbuntuRuntimeState {
+        if (_ubuntuRuntimeState.value.phase == UbuntuRuntimePhase.STOPPED) {
+            return _ubuntuRuntimeState.value
         }
+
+        updateUbuntuRuntime(UbuntuRuntimePhase.STOPPING, "Ubuntu is stopping.")
+        return try {
+            releaseRuntimeResources()
+            updateUbuntuRuntime(UbuntuRuntimePhase.STOPPED, "Ubuntu is stopped.")
+        } catch (error: Exception) {
+            Log.e(TAG, "Failed to stop Ubuntu runtime", error)
+            updateUbuntuRuntime(
+                UbuntuRuntimePhase.ERROR,
+                "Ubuntu failed to stop.",
+                error.message ?: "Unknown Ubuntu stop error."
+            )
+        }
+    }
 
     private fun updateUbuntuRuntime(
         phase: UbuntuRuntimePhase,
@@ -200,6 +236,109 @@ class TerminalManager private constructor(
         UbuntuRuntimeState(phase = phase, detail = detail, error = error).also {
             _ubuntuRuntimeState.value = it
         }
+
+    private fun loadUbuntuIdlePolicy(): UbuntuIdlePolicy {
+        val mode =
+            UbuntuIdleMode.valueOf(
+                prefs.getString(KEY_UBUNTU_IDLE_MODE, UbuntuIdleMode.KEEP_RUNNING.name)!!
+            )
+        val customMinutes =
+            prefs.getInt(
+                KEY_UBUNTU_IDLE_CUSTOM_MINUTES,
+                UbuntuIdlePolicy.DEFAULT_CUSTOM_MINUTES
+            )
+        return UbuntuIdlePolicy(mode = mode, customMinutes = customMinutes)
+    }
+
+    private fun recordUbuntuActivity() {
+        lastUbuntuActivityAtMillis = System.currentTimeMillis()
+        ensureUbuntuIdleMonitor()
+    }
+
+    private fun restartUbuntuIdleMonitor() {
+        cancelUbuntuIdleMonitor()
+        ensureUbuntuIdleMonitor()
+    }
+
+    private fun cancelUbuntuIdleMonitor() {
+        synchronized(ubuntuIdleMonitorLock) {
+            ubuntuIdleMonitorGeneration += 1L
+            ubuntuIdleShutdownJob?.cancel()
+            ubuntuIdleShutdownJob = null
+        }
+    }
+
+    private fun ensureUbuntuIdleMonitor() {
+        if (_ubuntuRuntimeState.value.phase != UbuntuRuntimePhase.RUNNING) return
+        if (_ubuntuIdlePolicy.value.timeoutMinutes == null) return
+        synchronized(ubuntuIdleMonitorLock) {
+            if (ubuntuIdleShutdownJob?.isActive == true) return
+            ubuntuIdleMonitorGeneration += 1L
+            val generation = ubuntuIdleMonitorGeneration
+            ubuntuIdleShutdownJob =
+                coroutineScope.launch {
+                    monitorUbuntuIdleDeadline(generation)
+                }
+        }
+    }
+
+    private suspend fun monitorUbuntuIdleDeadline(generation: Long) {
+        while (kotlin.coroutines.coroutineContext.isActive) {
+            if (generation != ubuntuIdleMonitorGeneration) return
+            val timeoutMinutes = _ubuntuIdlePolicy.value.timeoutMinutes ?: return
+            if (_ubuntuRuntimeState.value.phase != UbuntuRuntimePhase.RUNNING) return
+            val timeoutMillis = timeoutMinutes.toLong() * 60_000L
+            val observedActivityAt = lastUbuntuActivityAtMillis
+            val remaining =
+                timeoutMillis - (System.currentTimeMillis() - observedActivityAt)
+            if (remaining > 0L) {
+                delay(remaining)
+                continue
+            }
+            if (hasActiveUbuntuWork()) {
+                delay(ACTIVE_WORK_RECHECK_MS)
+                continue
+            }
+            if (lastUbuntuActivityAtMillis != observedActivityAt) continue
+            if (stopUbuntuIfStillIdle(generation, observedActivityAt, timeoutMillis)) return
+        }
+    }
+
+    private suspend fun stopUbuntuIfStillIdle(
+        generation: Long,
+        observedActivityAt: Long,
+        timeoutMillis: Long
+    ): Boolean =
+        ubuntuLifecycleMutex.withLock {
+            val stillIdle =
+                generation == ubuntuIdleMonitorGeneration &&
+                    _ubuntuRuntimeState.value.phase == UbuntuRuntimePhase.RUNNING &&
+                    lastUbuntuActivityAtMillis == observedActivityAt &&
+                    System.currentTimeMillis() - observedActivityAt >= timeoutMillis &&
+                    !hasActiveUbuntuWork()
+            if (!stillIdle) return@withLock false
+            synchronized(ubuntuIdleMonitorLock) {
+                if (generation == ubuntuIdleMonitorGeneration) {
+                    ubuntuIdleShutdownJob = null
+                }
+            }
+            stopUbuntuLocked()
+            true
+        }
+
+    private fun hasActiveUbuntuWork(): Boolean {
+        if (activeHiddenUbuntuOperations.get() > 0) return true
+        return terminalState.value.sessions.any { session ->
+            session.terminalType == TerminalType.LOCAL &&
+                (
+                    session.initState != SessionInitState.READY ||
+                        session.currentExecutingCommand?.isExecuting == true ||
+                        session.commandQueue.isNotEmpty() ||
+                        session.isInteractiveMode ||
+                        session.isWaitingForInteractiveInput
+                    )
+        }
+    }
 
     private suspend fun configuredTerminalType(): TerminalType =
         if (sshConfigManager.getConfig() != null && sshConfigManager.isEnabled()) {
@@ -236,6 +375,7 @@ class TerminalManager private constructor(
             if (!runtimeAllowsSession) {
                 throw IllegalStateException(UBUNTU_STOPPED_ERROR)
             }
+            recordUbuntuActivity()
         }
 
         val newSession = sessionManager.createNewSession(title, terminalType)
@@ -363,6 +503,9 @@ class TerminalManager private constructor(
     suspend fun sendCommand(command: String, commandId: String? = null): String {
         val actualCommandId = commandId ?: UUID.randomUUID().toString()
         val session = sessionManager.getCurrentSession() ?: return actualCommandId
+        if (session.terminalType == TerminalType.LOCAL) {
+            recordUbuntuActivity()
+        }
 
         // Allow input during initialization (e.g. password prompt) or interactive mode
         val isInitializing = session.initState != SessionInitState.READY
@@ -392,6 +535,9 @@ class TerminalManager private constructor(
     suspend fun sendCommandToSession(sessionId: String, command: String, commandId: String? = null): String {
         val actualCommandId = commandId ?: UUID.randomUUID().toString()
         val session = sessionManager.getSession(sessionId) ?: return actualCommandId
+        if (session.terminalType == TerminalType.LOCAL) {
+            recordUbuntuActivity()
+        }
 
         // 如果会话在交互模式，直接发送输入（不创建命令历史）
         if (session.isInteractiveMode) {
@@ -465,6 +611,9 @@ class TerminalManager private constructor(
     fun sendInput(input: String) {
         coroutineScope.launch(Dispatchers.IO) {
             val session = sessionManager.getCurrentSession() ?: return@launch
+            if (session.terminalType == TerminalType.LOCAL) {
+                recordUbuntuActivity()
+            }
 
             try {
                 writeInputToKernel(session, input, "direct-input")
@@ -489,6 +638,9 @@ class TerminalManager private constructor(
             try {
                 val currentSession = sessionManager.getCurrentSession()
                 currentSession?.let {
+                    if (it.terminalType == TerminalType.LOCAL) {
+                        recordUbuntuActivity()
+                    }
                     writeInputToKernel(it, "\u0003", "interrupt")
                     Log.d(TAG, "Sent interrupt signal (Ctrl+C) to session ${it.id}")
                 }
@@ -530,6 +682,9 @@ class TerminalManager private constructor(
                             var bytesRead: Int
                             while (inputStream.read(buffer).also { bytesRead = it } != -1) {
                                 val chunk = String(buffer, 0, bytesRead)
+                                if (sessionManager.getSession(sessionId)?.terminalType == TerminalType.LOCAL) {
+                                    recordUbuntuActivity()
+                                }
                                 Log.d(TAG, "Read chunk: '$chunk'")
                                 outputProcessor.processOutput(sessionId, chunk, sessionManager)
                             }
@@ -1442,6 +1597,7 @@ $prootBindSetup
     }
 
     fun prepareForMaintenance() {
+        cancelUbuntuIdleMonitor()
         kotlinx.coroutines.runBlocking {
             ubuntuLifecycleMutex.withLock {
                 releaseRuntimeResources()
@@ -1462,8 +1618,9 @@ $prootBindSetup
         executorKey: String = "default",
         timeoutMs: Long = 120000L
     ): HiddenExecResult {
+        val terminalType = configuredTerminalType()
         if (
-            configuredTerminalType() == TerminalType.LOCAL &&
+            terminalType == TerminalType.LOCAL &&
                 _ubuntuRuntimeState.value.phase != UbuntuRuntimePhase.RUNNING
         ) {
             return HiddenExecResult(
@@ -1474,21 +1631,33 @@ $prootBindSetup
             )
         }
 
-        val initialized = initializeEnvironment()
-        if (!initialized) {
-            return HiddenExecResult(
-                output = "",
-                exitCode = -1,
-                state = HiddenExecResult.State.SHELL_START_FAILED,
-                error = "Terminal environment initialization failed"
-            )
+        val tracksUbuntuActivity = terminalType == TerminalType.LOCAL
+        if (tracksUbuntuActivity) {
+            activeHiddenUbuntuOperations.incrementAndGet()
+            recordUbuntuActivity()
         }
+        return try {
+            val initialized = initializeEnvironment()
+            if (!initialized) {
+                return HiddenExecResult(
+                    output = "",
+                    exitCode = -1,
+                    state = HiddenExecResult.State.SHELL_START_FAILED,
+                    error = "Terminal environment initialization failed"
+                )
+            }
 
-        return getTerminalProvider().executeHiddenCommand(
-            command = command,
-            executorKey = executorKey,
-            timeoutMs = timeoutMs
-        )
+            getTerminalProvider().executeHiddenCommand(
+                command = command,
+                executorKey = executorKey,
+                timeoutMs = timeoutMs
+            )
+        } finally {
+            if (tracksUbuntuActivity) {
+                activeHiddenUbuntuOperations.decrementAndGet()
+                recordUbuntuActivity()
+            }
+        }
     }
 
     /**

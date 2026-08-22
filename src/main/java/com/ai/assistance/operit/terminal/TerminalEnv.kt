@@ -9,6 +9,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.ai.assistance.operit.terminal.data.TerminalSessionData
+import com.ai.assistance.operit.terminal.data.UbuntuIdlePolicy
 import com.ai.assistance.operit.terminal.data.UbuntuRuntimeState
 import kotlinx.coroutines.launch
 import android.util.Log
@@ -22,6 +23,7 @@ class TerminalEnv(
     isFullscreenState: State<Boolean>,
     terminalEmulatorState: State<AnsiTerminalEmulator>,
     ubuntuRuntimeState: State<UbuntuRuntimeState>,
+    ubuntuIdlePolicyState: State<UbuntuIdlePolicy>,
     private val terminalManager: TerminalManager,
     val forceShowSetup: Boolean = false
 ) {
@@ -31,6 +33,7 @@ class TerminalEnv(
     val isFullscreen by isFullscreenState
     val terminalEmulator by terminalEmulatorState
     val ubuntuRuntimeState by ubuntuRuntimeState
+    val ubuntuIdlePolicy by ubuntuIdlePolicyState
 
     var command by mutableStateOf("")
 
@@ -74,6 +77,10 @@ class TerminalEnv(
         }
     }
 
+    fun onUbuntuIdlePolicyChange(policy: UbuntuIdlePolicy) {
+        terminalManager.updateUbuntuIdlePolicy(policy)
+    }
+
     fun onNewSession() {
         // 在terminalManager的协程作用域中异步创建会话
         terminalManager.coroutineScope.launch {
@@ -101,6 +108,7 @@ fun rememberTerminalEnv(terminalManager: TerminalManager, forceShowSetup: Boolea
     val placeholderEmulator = remember { AnsiTerminalEmulator(screenWidth = 1, screenHeight = 1, historySize = 0) }
     val terminalEmulatorState = terminalManager.terminalEmulator.collectAsState(initial = placeholderEmulator)
     val ubuntuRuntimeState = terminalManager.ubuntuRuntimeState.collectAsState()
+    val ubuntuIdlePolicyState = terminalManager.ubuntuIdlePolicy.collectAsState()
 
     return remember(terminalManager, forceShowSetup) {
         TerminalEnv(
@@ -110,6 +118,7 @@ fun rememberTerminalEnv(terminalManager: TerminalManager, forceShowSetup: Boolea
             isFullscreenState = isFullscreenState,
             terminalEmulatorState = terminalEmulatorState,
             ubuntuRuntimeState = ubuntuRuntimeState,
+            ubuntuIdlePolicyState = ubuntuIdlePolicyState,
             terminalManager = terminalManager,
             forceShowSetup = forceShowSetup
         )

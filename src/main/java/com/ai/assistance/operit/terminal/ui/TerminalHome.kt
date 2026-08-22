@@ -22,6 +22,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
+import androidx.compose.material.icons.filled.Schedule
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
@@ -44,9 +45,12 @@ import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ai.assistance.operit.terminal.data.CommandHistoryItem
+import com.ai.assistance.operit.terminal.data.UbuntuIdleMode
+import com.ai.assistance.operit.terminal.data.UbuntuIdlePolicy
 import com.ai.assistance.operit.terminal.data.UbuntuRuntimePhase
 import com.ai.assistance.operit.terminal.data.UbuntuRuntimeState
 import com.ai.assistance.operit.terminal.view.canvas.CanvasTerminalOutput
@@ -421,8 +425,10 @@ fun TerminalHome(
                         onNavigateToSetup = onNavigateToSetup,
                         onNavigateToSettings = onNavigateToSettings,
                         runtimeState = env.ubuntuRuntimeState,
+                        idlePolicy = env.ubuntuIdlePolicy,
                         onStartUbuntu = env::onStartUbuntu,
                         onStopUbuntu = env::onStopUbuntu,
+                        onIdlePolicyChange = env::onUbuntuIdlePolicyChange,
                         isDirectInputMode = isDirectInputMode,
                         showVirtualKeyboard = showVirtualKeyboard,
                         onToggleVirtualKeyboard = { showVirtualKeyboard = !showVirtualKeyboard },
@@ -675,14 +681,17 @@ private fun TerminalToolbar(
     onNavigateToSetup: () -> Unit,
     onNavigateToSettings: () -> Unit,
     runtimeState: UbuntuRuntimeState,
+    idlePolicy: UbuntuIdlePolicy,
     onStartUbuntu: () -> Unit,
     onStopUbuntu: () -> Unit,
+    onIdlePolicyChange: (UbuntuIdlePolicy) -> Unit,
     isDirectInputMode: Boolean,
     showVirtualKeyboard: Boolean,
     onToggleVirtualKeyboard: () -> Unit,
     onToggleInputMode: () -> Unit
 ) {
     val context = LocalContext.current
+    var showIdlePolicyDialog by remember { mutableStateOf(false) }
     val runtimeActionText =
         when (runtimeState.phase) {
             UbuntuRuntimePhase.STOPPED -> com.ai.assistance.operit.terminal.R.string.ubuntu_runtime_start
@@ -781,6 +790,39 @@ private fun TerminalToolbar(
                 )
             }
 
+            Surface(
+                modifier = Modifier.clickable { showIdlePolicyDialog = true },
+                color = Color(0xFF3A3A3A),
+                shape = RoundedCornerShape(6.dp)
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(padding * 0.25f),
+                    modifier =
+                        Modifier.padding(
+                            horizontal = padding * 0.6f,
+                            vertical = padding * 0.4f
+                        )
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.Schedule,
+                        contentDescription =
+                            context.getString(
+                                com.ai.assistance.operit.terminal.R.string.ubuntu_idle_button
+                            ),
+                        tint = Color.White,
+                        modifier = Modifier.size(padding * 1.6f)
+                    )
+                    Text(
+                        text = idlePolicy.timeoutMinutes?.let { "${it}m" } ?: "∞",
+                        color = Color.White,
+                        fontFamily = FontFamily.Default,
+                        fontSize = fontSize,
+                        fontWeight = FontWeight.Medium
+                    )
+                }
+            }
+
             // 环境配置按钮
             Surface(
                 modifier = Modifier.clickable {
@@ -852,7 +894,193 @@ private fun TerminalToolbar(
             )
         }
     }
+
+    if (showIdlePolicyDialog) {
+        UbuntuIdlePolicyDialog(
+            currentPolicy = idlePolicy,
+            onDismiss = { showIdlePolicyDialog = false },
+            onApply = { policy ->
+                onIdlePolicyChange(policy)
+                showIdlePolicyDialog = false
+            }
+        )
+    }
 }
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun UbuntuIdlePolicyDialog(
+    currentPolicy: UbuntuIdlePolicy,
+    onDismiss: () -> Unit,
+    onApply: (UbuntuIdlePolicy) -> Unit
+) {
+    val context = LocalContext.current
+    var selectedMode by remember(currentPolicy) { mutableStateOf(currentPolicy.mode) }
+    var customMinutesText by remember(currentPolicy) {
+        mutableStateOf(currentPolicy.customMinutes.toString())
+    }
+    var expanded by remember { mutableStateOf(false) }
+    val customMinutes = customMinutesText.toIntOrNull()
+    val customIsValid =
+        customMinutes != null &&
+            customMinutes in
+                UbuntuIdlePolicy.MIN_CUSTOM_MINUTES..UbuntuIdlePolicy.MAX_CUSTOM_MINUTES
+    val canApply = selectedMode != UbuntuIdleMode.CUSTOM || customIsValid
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = {
+            Text(
+                context.getString(
+                    com.ai.assistance.operit.terminal.R.string.ubuntu_idle_dialog_title
+                )
+            )
+        },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                ExposedDropdownMenuBox(
+                    expanded = expanded,
+                    onExpandedChange = { expanded = !expanded }
+                ) {
+                    OutlinedTextField(
+                        value = ubuntuIdleModeLabel(context, selectedMode),
+                        onValueChange = {},
+                        readOnly = true,
+                        label = {
+                            Text(
+                                context.getString(
+                                    com.ai.assistance.operit.terminal.R.string.ubuntu_idle_policy_label
+                                )
+                            )
+                        },
+                        trailingIcon = {
+                            ExposedDropdownMenuDefaults.TrailingIcon(expanded = expanded)
+                        },
+                        modifier = Modifier.fillMaxWidth().menuAnchor()
+                    )
+                    ExposedDropdownMenu(
+                        expanded = expanded,
+                        onDismissRequest = { expanded = false }
+                    ) {
+                        UbuntuIdleMode.entries.forEach { mode ->
+                            DropdownMenuItem(
+                                text = { Text(ubuntuIdleModeLabel(context, mode)) },
+                                onClick = {
+                                    selectedMode = mode
+                                    expanded = false
+                                }
+                            )
+                        }
+                    }
+                }
+
+                if (selectedMode == UbuntuIdleMode.CUSTOM) {
+                    OutlinedTextField(
+                        value = customMinutesText,
+                        onValueChange = { value ->
+                            customMinutesText = value.filter { it.isDigit() }
+                        },
+                        singleLine = true,
+                        isError = !customIsValid,
+                        label = {
+                            Text(
+                                context.getString(
+                                    com.ai.assistance.operit.terminal.R.string.ubuntu_idle_custom_minutes
+                                )
+                            )
+                        },
+                        supportingText = {
+                            Text(
+                                context.getString(
+                                    if (customIsValid) {
+                                        com.ai.assistance.operit.terminal.R.string.ubuntu_idle_custom_hint
+                                    } else {
+                                        com.ai.assistance.operit.terminal.R.string.ubuntu_idle_custom_error
+                                    }
+                                )
+                            )
+                        },
+                        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Number),
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+
+                Text(
+                    text =
+                        context.getString(
+                            com.ai.assistance.operit.terminal.R.string.ubuntu_idle_safety_note
+                        ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    val appliedCustomMinutes =
+                        if (selectedMode == UbuntuIdleMode.CUSTOM) {
+                            requireNotNull(customMinutes)
+                        } else {
+                            currentPolicy.customMinutes
+                        }
+                    onApply(
+                        UbuntuIdlePolicy(
+                            mode = selectedMode,
+                            customMinutes = appliedCustomMinutes
+                        )
+                    )
+                },
+                enabled = canApply
+            ) {
+                Text(
+                    context.getString(
+                        com.ai.assistance.operit.terminal.R.string.ubuntu_idle_apply
+                    )
+                )
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(
+                    context.getString(
+                        com.ai.assistance.operit.terminal.R.string.ubuntu_idle_cancel
+                    )
+                )
+            }
+        }
+    )
+}
+
+private fun ubuntuIdleModeLabel(context: Context, mode: UbuntuIdleMode): String =
+    when (mode) {
+        UbuntuIdleMode.KEEP_RUNNING ->
+            context.getString(
+                com.ai.assistance.operit.terminal.R.string.ubuntu_idle_keep_running
+            )
+        UbuntuIdleMode.MINUTES_10 ->
+            context.getString(
+                com.ai.assistance.operit.terminal.R.string.ubuntu_idle_minutes,
+                10
+            )
+        UbuntuIdleMode.MINUTES_15 ->
+            context.getString(
+                com.ai.assistance.operit.terminal.R.string.ubuntu_idle_minutes,
+                15
+            )
+        UbuntuIdleMode.MINUTES_30 ->
+            context.getString(
+                com.ai.assistance.operit.terminal.R.string.ubuntu_idle_minutes,
+                30
+            )
+        UbuntuIdleMode.MINUTES_60 ->
+            context.getString(
+                com.ai.assistance.operit.terminal.R.string.ubuntu_idle_minutes,
+                60
+            )
+        UbuntuIdleMode.CUSTOM ->
+            context.getString(com.ai.assistance.operit.terminal.R.string.ubuntu_idle_custom)
+    }
 
 @Composable
 private fun VirtualKeyboard(
