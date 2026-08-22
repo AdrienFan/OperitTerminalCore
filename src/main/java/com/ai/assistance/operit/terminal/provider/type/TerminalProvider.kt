@@ -74,7 +74,8 @@ interface TerminalProvider {
     suspend fun executeHiddenCommand(
         command: String,
         executorKey: String = "default",
-        timeoutMs: Long = 120000L
+        timeoutMs: Long = 120000L,
+        onOutputSnapshot: ((String) -> Unit)? = null
     ): HiddenExecResult
     
     /**

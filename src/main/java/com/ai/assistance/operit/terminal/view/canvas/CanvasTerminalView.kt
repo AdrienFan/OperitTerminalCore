@@ -440,6 +440,8 @@ class CanvasTerminalView @JvmOverloads constructor(
     private var onTabClick: ((String) -> Unit)? = null
     private var onTabClose: ((String) -> Unit)? = null
     private var onNewTab: (() -> Unit)? = null
+    private var onSharedView: (() -> Unit)? = null
+    private var sharedViewActive: Boolean = false
     @Volatile
     private var tabHitSnapshot = TabHitSnapshot()
     private var tabContentWidth = 0f
@@ -549,13 +551,15 @@ class CanvasTerminalView @JvmOverloads constructor(
 
     private data class TabHitSnapshot(
         val nodes: List<TabHitNode> = emptyList(),
-        val addButtonRect: RectF = RectF()
+        val addButtonRect: RectF = RectF(),
+        val sharedButtonRect: RectF = RectF()
     )
 
     private sealed interface TabTouchTarget {
         data object None : TabTouchTarget
         data object Background : TabTouchTarget
         data object NewTab : TabTouchTarget
+        data object SharedView : TabTouchTarget
         data class SelectTab(val tabId: String) : TabTouchTarget
         data class CloseTab(val tabId: String) : TabTouchTarget
     }
@@ -925,7 +929,9 @@ class CanvasTerminalView @JvmOverloads constructor(
         currentTabId: String?,
         onTabClick: ((String) -> Unit)?,
         onTabClose: ((String) -> Unit)?,
-        onNewTab: (() -> Unit)?
+        onNewTab: (() -> Unit)?,
+        onSharedView: (() -> Unit)?,
+        sharedViewActive: Boolean
     ) {
         val newTabCount = tabs.size
         this.tabs = tabs.toList()
@@ -933,6 +939,8 @@ class CanvasTerminalView @JvmOverloads constructor(
         this.onTabClick = onTabClick
         this.onTabClose = onTabClose
         this.onNewTab = onNewTab
+        this.onSharedView = onSharedView
+        this.sharedViewActive = sharedViewActive
         if (!hasTabBar()) {
             recycleTabVelocityTracker()
             resetTabTouchState()
@@ -998,8 +1006,9 @@ class CanvasTerminalView @JvmOverloads constructor(
         }
     }
 
-    private fun hasTabBar(): Boolean = tabs.isNotEmpty() || onNewTab != null
+    private fun hasTabBar(): Boolean = tabs.isNotEmpty() || onNewTab != null || onSharedView != null
     private fun hasAddTabButton(): Boolean = onNewTab != null
+    private fun hasSharedViewButton(): Boolean = onSharedView != null
 
     private fun getTerminalContentTop(): Float = if (hasTabBar()) tabBarHeightPx else 0f
     private fun getTerminalVisualOffsetY(): Int =
@@ -1013,7 +1022,10 @@ class CanvasTerminalView @JvmOverloads constructor(
 
     private fun getTabsViewportWidth(totalWidth: Float = width.toFloat()): Float {
         val addButtonArea = if (hasAddTabButton()) addButtonSizePx + tabSpacingPx else 0f
-        return (totalWidth - tabHorizontalPaddingPx * 2f - addButtonArea).coerceAtLeast(0f)
+        val sharedButtonArea = if (hasSharedViewButton()) addButtonSizePx + tabSpacingPx else 0f
+        return (
+            totalWidth - tabHorizontalPaddingPx * 2f - addButtonArea - sharedButtonArea
+        ).coerceAtLeast(0f)
     }
 
     private fun measureTabWidth(tab: TerminalTabRenderItem): Float {
@@ -1312,6 +1324,8 @@ class CanvasTerminalView @JvmOverloads constructor(
         onTabClick = null
         onTabClose = null
         onNewTab = null
+        onSharedView = null
+        sharedViewActive = false
         tabHitSnapshot = TabHitSnapshot()
         pendingScrollToEndAfterNewTab = false
         pendingScrollToEndMinTabCount = 0
@@ -1435,6 +1449,7 @@ class CanvasTerminalView @JvmOverloads constructor(
         val rowTop = tabVerticalPaddingPx
         val rowBottom = (barHeight - tabVerticalPaddingPx).coerceAtLeast(rowTop + 1f)
         val addButtonRect = RectF()
+        val sharedButtonRect = RectF()
         val addButtonLeft: Float
         if (hasAddTabButton()) {
             val addButtonRight = (canvas.width.toFloat() - tabHorizontalPaddingPx).coerceAtLeast(0f)
@@ -1452,14 +1467,48 @@ class CanvasTerminalView @JvmOverloads constructor(
             addButtonLeft = (canvas.width.toFloat() - tabHorizontalPaddingPx).coerceAtLeast(0f)
         }
 
+        val sharedButtonLeft: Float
+        if (hasSharedViewButton()) {
+            val sharedButtonRight =
+                (addButtonLeft - if (hasAddTabButton()) tabSpacingPx else 0f).coerceAtLeast(0f)
+            sharedButtonLeft = (sharedButtonRight - addButtonSizePx).coerceAtLeast(0f)
+            val sharedButtonTop =
+                rowTop + ((rowBottom - rowTop - addButtonSizePx) / 2f).coerceAtLeast(0f)
+            val sharedButtonBottom = (sharedButtonTop + addButtonSizePx).coerceAtMost(rowBottom)
+            sharedButtonRect.set(
+                sharedButtonLeft,
+                sharedButtonTop,
+                sharedButtonRight,
+                sharedButtonBottom
+            )
+            val isSharedPressed =
+                isTabTouchActive &&
+                    !tabTouchMoved &&
+                    activeTabTouchTarget is TabTouchTarget.SharedView &&
+                    sharedButtonRect.contains(tabTouchX, tabTouchY)
+            drawSharedViewButton(
+                canvas,
+                sharedButtonRect,
+                isPressed = isSharedPressed,
+                isActive = sharedViewActive
+            )
+        } else {
+            sharedButtonLeft = addButtonLeft
+        }
+
         val tabsLeft = tabHorizontalPaddingPx
-        val tabsRight = if (hasAddTabButton()) {
+        val tabsRight = if (hasSharedViewButton()) {
+            (sharedButtonLeft - tabSpacingPx).coerceAtLeast(tabsLeft)
+        } else if (hasAddTabButton()) {
             (addButtonLeft - tabSpacingPx).coerceAtLeast(tabsLeft)
         } else {
             (canvas.width.toFloat() - tabHorizontalPaddingPx).coerceAtLeast(tabsLeft)
         }
         if (tabsRight <= tabsLeft) {
-            tabHitSnapshot = TabHitSnapshot(addButtonRect = RectF(addButtonRect))
+            tabHitSnapshot = TabHitSnapshot(
+                addButtonRect = RectF(addButtonRect),
+                sharedButtonRect = RectF(sharedButtonRect)
+            )
             tabContentWidth = 0f
             tabScrollOffsetX = 0f
             if (!tabScroller.isFinished) {
@@ -1539,7 +1588,8 @@ class CanvasTerminalView @JvmOverloads constructor(
         }
         tabHitSnapshot = TabHitSnapshot(
             nodes = nextTabNodes.toList(),
-            addButtonRect = RectF(addButtonRect)
+            addButtonRect = RectF(addButtonRect),
+            sharedButtonRect = RectF(sharedButtonRect)
         )
     }
 
@@ -1598,6 +1648,32 @@ class CanvasTerminalView @JvmOverloads constructor(
         canvas.drawLine(cx, cy - half, cx, cy + half, tabIconPaint)
     }
 
+    private fun drawSharedViewButton(
+        canvas: Canvas,
+        rect: RectF,
+        isPressed: Boolean,
+        isActive: Boolean
+    ) {
+        if (rect.isEmpty) return
+        tabPaint.color = if (isPressed) tabAddPressedBgColor else tabInactiveColor
+        canvas.drawRoundRect(rect, tabCornerRadiusPx * 0.8f, tabCornerRadiusPx * 0.8f, tabPaint)
+
+        val cx = rect.centerX()
+        val cy = rect.centerY()
+        val eyeHalfWidth = rect.width() * 0.27f
+        val eyeHalfHeight = rect.height() * 0.16f
+        tabIconPaint.color = if (isActive) 0xFF4DA3FF.toInt() else Color.GRAY
+        val eyeRect = RectF(
+            cx - eyeHalfWidth,
+            cy - eyeHalfHeight,
+            cx + eyeHalfWidth,
+            cy + eyeHalfHeight
+        )
+        canvas.drawOval(eyeRect, tabIconPaint)
+        tabPaint.color = tabIconPaint.color
+        canvas.drawCircle(cx, cy, rect.width() * 0.075f, tabPaint)
+    }
+
     private fun drawCloseIcon(canvas: Canvas, rect: RectF, isActive: Boolean, isPressed: Boolean) {
         val cx = rect.centerX()
         val cy = rect.centerY()
@@ -1636,6 +1712,9 @@ class CanvasTerminalView @JvmOverloads constructor(
         if (hitSnapshot.addButtonRect.contains(x, y)) {
             return TabTouchTarget.NewTab
         }
+        if (hitSnapshot.sharedButtonRect.contains(x, y)) {
+            return TabTouchTarget.SharedView
+        }
         val nodes = hitSnapshot.nodes
         for (index in nodes.indices.reversed()) {
             val node = nodes[index]
@@ -1654,6 +1733,7 @@ class CanvasTerminalView @JvmOverloads constructor(
             a is TabTouchTarget.SelectTab && b is TabTouchTarget.SelectTab -> a.tabId == b.tabId
             a is TabTouchTarget.CloseTab && b is TabTouchTarget.CloseTab -> a.tabId == b.tabId
             a is TabTouchTarget.NewTab && b is TabTouchTarget.NewTab -> true
+            a is TabTouchTarget.SharedView && b is TabTouchTarget.SharedView -> true
             a is TabTouchTarget.Background && b is TabTouchTarget.Background -> true
             a is TabTouchTarget.None && b is TabTouchTarget.None -> true
             else -> false
@@ -1669,6 +1749,7 @@ class CanvasTerminalView @JvmOverloads constructor(
                 pendingScrollToEndMinTabCount = tabs.size + 1
                 onNewTab?.invoke()
             }
+            is TabTouchTarget.SharedView -> onSharedView?.invoke()
             TabTouchTarget.Background, TabTouchTarget.None -> Unit
         }
     }

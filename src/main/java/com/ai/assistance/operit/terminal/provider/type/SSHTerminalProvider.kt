@@ -160,7 +160,8 @@ class SSHTerminalProvider(
     override suspend fun executeHiddenCommand(
         command: String,
         executorKey: String,
-        timeoutMs: Long
+        timeoutMs: Long,
+        onOutputSnapshot: ((String) -> Unit)?
     ): HiddenExecResult {
         val id = sshConnectionId
             ?: return HiddenExecResult(
@@ -174,7 +175,9 @@ class SSHTerminalProvider(
             command = command,
             timeoutMs = timeoutMs,
             connectionId = id
-        ).getOrElse { error ->
+        ).onSuccess { result ->
+            onOutputSnapshot?.invoke(result.output)
+        }.getOrElse { error ->
             Log.e(TAG, "Failed to execute hidden SSH command", error)
             HiddenExecResult(
                 output = "",

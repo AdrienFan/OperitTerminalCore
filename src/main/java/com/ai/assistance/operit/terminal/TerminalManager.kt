@@ -55,6 +55,18 @@ import com.ai.assistance.operit.terminal.provider.type.SSHTerminalProvider
 import com.ai.assistance.operit.terminal.data.TerminalSessionData
 import com.ai.assistance.operit.terminal.view.domain.ansi.AnsiTerminalEmulator
 
+/** In-memory, read-only view of the latest hidden Ubuntu command used by AI tooling. */
+data class SharedHiddenTerminalState(
+    val operationId: String? = null,
+    val command: String = "",
+    val output: String = "",
+    val isActive: Boolean = false,
+    val activeOperationCount: Int = 0,
+    val exitCode: Int? = null,
+    val error: String? = null,
+    val updatedAtMillis: Long = 0L
+)
+
 class TerminalManager private constructor(
     private val context: Context
 ) {
@@ -114,6 +126,9 @@ class TerminalManager private constructor(
     private val _ubuntuIdlePolicy = MutableStateFlow(loadUbuntuIdlePolicy())
     val ubuntuIdlePolicy: StateFlow<UbuntuIdlePolicy> = _ubuntuIdlePolicy.asStateFlow()
     private val activeHiddenUbuntuOperations = AtomicInteger(0)
+    private val _sharedHiddenTerminalState = MutableStateFlow(SharedHiddenTerminalState())
+    val sharedHiddenTerminalState: StateFlow<SharedHiddenTerminalState> =
+        _sharedHiddenTerminalState.asStateFlow()
     @Volatile private var lastUbuntuActivityAtMillis = System.currentTimeMillis()
     @Volatile private var ubuntuIdleMonitorGeneration = 0L
     private var ubuntuIdleShutdownJob: Job? = null
@@ -149,6 +164,8 @@ class TerminalManager private constructor(
         private const val KEY_UBUNTU_IDLE_MODE = "ubuntu_idle_mode"
         private const val KEY_UBUNTU_IDLE_CUSTOM_MINUTES = "ubuntu_idle_custom_minutes"
         private const val ACTIVE_WORK_RECHECK_MS = 1_000L
+        private const val MAX_SHARED_COMMAND_CHARS = 12_000
+        private const val MAX_SHARED_OUTPUT_CHARS = 64_000
     }
 
     fun currentUbuntuRuntimeState(): UbuntuRuntimeState = _ubuntuRuntimeState.value
@@ -1634,32 +1651,93 @@ $prootBindSetup
         }
 
         val tracksUbuntuActivity = terminalType == TerminalType.LOCAL
+        val operationId = UUID.randomUUID().toString()
         if (tracksUbuntuActivity) {
-            activeHiddenUbuntuOperations.incrementAndGet()
+            val activeCount = activeHiddenUbuntuOperations.incrementAndGet()
+            _sharedHiddenTerminalState.value = SharedHiddenTerminalState(
+                operationId = operationId,
+                command = command.takeLast(MAX_SHARED_COMMAND_CHARS),
+                isActive = true,
+                activeOperationCount = activeCount,
+                updatedAtMillis = System.currentTimeMillis()
+            )
             recordUbuntuActivity()
         }
         return try {
             val initialized = initializeEnvironment()
             if (!initialized) {
-                return HiddenExecResult(
+                val failure = HiddenExecResult(
                     output = "",
                     exitCode = -1,
                     state = HiddenExecResult.State.SHELL_START_FAILED,
                     error = "Terminal environment initialization failed"
                 )
+                if (tracksUbuntuActivity) {
+                    completeSharedHiddenOperation(operationId, failure)
+                }
+                return failure
             }
 
-            getTerminalProvider().executeHiddenCommand(
+            val result = getTerminalProvider().executeHiddenCommand(
                 command = command,
                 executorKey = executorKey,
-                timeoutMs = timeoutMs
+                timeoutMs = timeoutMs,
+                onOutputSnapshot = if (tracksUbuntuActivity) {
+                    { output -> updateSharedHiddenOutput(operationId, output) }
+                } else {
+                    null
+                }
             )
+            if (tracksUbuntuActivity) {
+                completeSharedHiddenOperation(operationId, result)
+            }
+            result
+        } catch (error: Throwable) {
+            if (tracksUbuntuActivity) {
+                failSharedHiddenOperation(operationId, error)
+            }
+            throw error
         } finally {
             if (tracksUbuntuActivity) {
-                activeHiddenUbuntuOperations.decrementAndGet()
+                val activeCount = activeHiddenUbuntuOperations.decrementAndGet().coerceAtLeast(0)
+                val current = _sharedHiddenTerminalState.value
+                _sharedHiddenTerminalState.value = current.copy(
+                    isActive = activeCount > 0,
+                    activeOperationCount = activeCount,
+                    updatedAtMillis = System.currentTimeMillis()
+                )
                 recordUbuntuActivity()
             }
         }
+    }
+
+    private fun updateSharedHiddenOutput(operationId: String, output: String) {
+        val current = _sharedHiddenTerminalState.value
+        if (current.operationId != operationId) return
+        _sharedHiddenTerminalState.value = current.copy(
+            output = output.takeLast(MAX_SHARED_OUTPUT_CHARS),
+            updatedAtMillis = System.currentTimeMillis()
+        )
+    }
+
+    private fun completeSharedHiddenOperation(operationId: String, result: HiddenExecResult) {
+        val current = _sharedHiddenTerminalState.value
+        if (current.operationId != operationId) return
+        _sharedHiddenTerminalState.value = current.copy(
+            output = result.output.takeLast(MAX_SHARED_OUTPUT_CHARS),
+            exitCode = result.exitCode,
+            error = result.error.takeIf { it.isNotBlank() },
+            updatedAtMillis = System.currentTimeMillis()
+        )
+    }
+
+    private fun failSharedHiddenOperation(operationId: String, error: Throwable) {
+        val current = _sharedHiddenTerminalState.value
+        if (current.operationId != operationId) return
+        _sharedHiddenTerminalState.value = current.copy(
+            error = error.message ?: error::class.java.simpleName,
+            updatedAtMillis = System.currentTimeMillis()
+        )
     }
 
     /**

@@ -122,7 +122,8 @@ class LocalTerminalProvider(
     override suspend fun executeHiddenCommand(
         command: String,
         executorKey: String,
-        timeoutMs: Long
+        timeoutMs: Long,
+        onOutputSnapshot: ((String) -> Unit)?
     ): HiddenExecResult {
         val shell =
             try {
@@ -147,7 +148,7 @@ class LocalTerminalProvider(
                         shell.writer.write(wrappedCommand)
                         shell.writer.flush()
                     }
-                    collectHiddenExecResult(shell, token, timeoutMs)
+                    collectHiddenExecResult(shell, token, timeoutMs, onOutputSnapshot)
                 }
             }
             shell.activeProcessGroupId.set(NO_ACTIVE_PROCESS_GROUP)
@@ -313,7 +314,8 @@ class LocalTerminalProvider(
     private suspend fun collectHiddenExecResult(
         shell: HiddenExecShell,
         token: String,
-        timeoutMs: Long
+        timeoutMs: Long,
+        onOutputSnapshot: ((String) -> Unit)?
     ): HiddenExecResult {
         val endMarkerPrefix = "$END_MARKER_PREFIX$token:"
         val deadline = System.currentTimeMillis() + timeoutMs
@@ -326,7 +328,14 @@ class LocalTerminalProvider(
                 } ?: break
             logHiddenExecChunk(shell.key, token, chunk)
             builder.append(chunk)
-            extractHiddenExecPid(builder.toString(), token)?.let { processGroupId ->
+            val rawSnapshot = builder.toString()
+            onOutputSnapshot?.let { observer ->
+                runCatching { observer(extractHiddenExecOutput(rawSnapshot, token)) }
+                    .onFailure { error ->
+                        Log.w(TAG, "Hidden exec output observer failed", error)
+                    }
+            }
+            extractHiddenExecPid(rawSnapshot, token)?.let { processGroupId ->
                 shell.activeProcessGroupId.set(processGroupId)
             }
             if (builder.indexOf(endMarkerPrefix) >= 0) {

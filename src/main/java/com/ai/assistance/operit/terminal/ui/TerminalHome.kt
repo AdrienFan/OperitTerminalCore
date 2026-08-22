@@ -15,6 +15,8 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
@@ -48,6 +50,8 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.ai.assistance.operit.terminal.data.CommandHistoryItem
 import com.ai.assistance.operit.terminal.data.UbuntuIdleMode
 import com.ai.assistance.operit.terminal.data.UbuntuIdlePolicy
@@ -60,6 +64,8 @@ import com.ai.assistance.operit.terminal.view.canvas.TerminalTabRenderItem
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import com.ai.assistance.operit.terminal.TerminalEnv
+import com.ai.assistance.operit.terminal.SharedHiddenTerminalState
+import com.ai.assistance.operit.terminal.TerminalManager
 import com.ai.assistance.operit.terminal.utils.TerminalFontConfigManager
 import com.ai.assistance.operit.terminal.utils.VirtualKeyAction
 import com.ai.assistance.operit.terminal.utils.VirtualKeyboardButtonConfig
@@ -84,6 +90,9 @@ fun TerminalHome(
     onNavigateToSettings: () -> Unit
 ) {
     val context = LocalContext.current
+    val terminalManager = remember(context) { TerminalManager.getInstance(context) }
+    val sharedHiddenState by terminalManager.sharedHiddenTerminalState.collectAsState()
+    var showSharedHiddenTerminal by remember { mutableStateOf(false) }
     val keyboardController = LocalSoftwareKeyboardController.current
     val rootView = LocalView.current
     val density = LocalDensity.current
@@ -327,7 +336,9 @@ fun TerminalHome(
                         currentTabId = env.currentSessionId,
                         onTabClick = env::onSwitchSession,
                         onTabClose = onTabCloseRequest,
-                        onNewTab = env::onNewSession
+                        onNewTab = env::onNewSession,
+                        onSharedView = { showSharedHiddenTerminal = true },
+                        sharedViewActive = sharedHiddenState.isActive
                     )
                 } else {
                     UbuntuRuntimePanel(
@@ -384,7 +395,9 @@ fun TerminalHome(
                         currentTabId = env.currentSessionId,
                         onTabClick = env::onSwitchSession,
                         onTabClose = onTabCloseRequest,
-                        onNewTab = env::onNewSession
+                        onNewTab = env::onNewSession,
+                        onSharedView = { showSharedHiddenTerminal = true },
+                        sharedViewActive = sharedHiddenState.isActive
                     )
                 } else {
                     // 嵌入聊天页时，外层已统一处理 IME；独立终端页则继续使用本地 IME 位移来驱动画布 viewport。
@@ -406,7 +419,9 @@ fun TerminalHome(
                         currentTabId = env.currentSessionId,
                         onTabClick = env::onSwitchSession,
                         onTabClose = onTabCloseRequest,
-                        onNewTab = env::onNewSession
+                        onNewTab = env::onNewSession,
+                        onSharedView = { showSharedHiddenTerminal = true },
+                        sharedViewActive = sharedHiddenState.isActive
                     )
                 }
 
@@ -528,6 +543,13 @@ fun TerminalHome(
         }
     }
 
+    if (showSharedHiddenTerminal) {
+        SharedHiddenTerminalDialog(
+            state = sharedHiddenState,
+            onDismiss = { showSharedHiddenTerminal = false }
+        )
+    }
+
     // 删除确认弹窗
     if (showDeleteConfirmDialog && sessionToDelete != null) {
         val context = LocalContext.current
@@ -583,6 +605,108 @@ fun TerminalHome(
             titleContentColor = Color.White,
             textContentColor = Color.Gray
         )
+    }
+}
+
+@Composable
+private fun SharedHiddenTerminalDialog(
+    state: SharedHiddenTerminalState,
+    onDismiss: () -> Unit
+) {
+    val scrollState = rememberScrollState()
+    LaunchedEffect(state.command, state.output, state.error) {
+        scrollState.scrollTo(scrollState.maxValue)
+    }
+
+    Dialog(
+        onDismissRequest = onDismiss,
+        properties = DialogProperties(usePlatformDefaultWidth = false)
+    ) {
+        Surface(
+            modifier = Modifier.fillMaxSize(),
+            color = Color.Black
+        ) {
+            Column(modifier = Modifier.fillMaxSize()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(Color(0xFF2D2D2D))
+                        .padding(horizontal = 16.dp, vertical = 8.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "●",
+                        color = if (state.isActive) Color(0xFF4DA3FF) else Color.Gray,
+                        fontSize = 14.sp
+                    )
+                    Text(
+                        text = "  兰儿 Ubuntu 共享窗口 · 只读",
+                        color = Color.White,
+                        fontWeight = FontWeight.SemiBold,
+                        modifier = Modifier.weight(1f)
+                    )
+                    TextButton(onClick = onDismiss) {
+                        Text("关闭", color = Color.White)
+                    }
+                }
+
+                SelectionContainer {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .verticalScroll(scrollState)
+                            .padding(16.dp)
+                    ) {
+                        Text(
+                            text = when {
+                                state.isActive -> "兰儿正在操作 Ubuntu"
+                                state.operationId == null -> "暂无共享操作"
+                                else -> "最近一次操作已结束"
+                            },
+                            color = if (state.isActive) Color(0xFF4DA3FF) else Color.Gray,
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = 13.sp
+                        )
+                        if (state.command.isNotBlank()) {
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "\$ ${state.command}",
+                                color = Color(0xFF8BC34A),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 14.sp
+                            )
+                        }
+                        if (state.output.isNotBlank()) {
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = state.output,
+                                color = Color.White,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 14.sp
+                            )
+                        }
+                        state.error?.let { error ->
+                            Spacer(Modifier.height(8.dp))
+                            Text(
+                                text = error,
+                                color = Color(0xFFFF8A80),
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 13.sp
+                            )
+                        }
+                        state.exitCode?.let { exitCode ->
+                            Spacer(Modifier.height(12.dp))
+                            Text(
+                                text = "[exit $exitCode]",
+                                color = Color.Gray,
+                                fontFamily = FontFamily.Monospace,
+                                fontSize = 12.sp
+                            )
+                        }
+                    }
+                }
+            }
+        }
     }
 }
 
