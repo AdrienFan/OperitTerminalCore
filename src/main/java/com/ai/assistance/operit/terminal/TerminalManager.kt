@@ -191,8 +191,10 @@ class TerminalManager private constructor(
                     terminalType = TerminalType.LOCAL,
                     allowDuringStart = true
                 )
-                updateUbuntuRuntime(UbuntuRuntimePhase.RUNNING, "Ubuntu is running.")
+                val runningState =
+                    updateUbuntuRuntime(UbuntuRuntimePhase.RUNNING, "Ubuntu is running.")
                 recordUbuntuActivity()
+                runningState
             } catch (error: Exception) {
                 Log.e(TAG, "Failed to start Ubuntu runtime", error)
                 releaseRuntimeResources()
