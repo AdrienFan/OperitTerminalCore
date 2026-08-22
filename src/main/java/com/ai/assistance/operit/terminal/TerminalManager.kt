@@ -40,6 +40,8 @@ import com.ai.assistance.operit.terminal.data.UbuntuIdleMode
 import com.ai.assistance.operit.terminal.data.UbuntuIdlePolicy
 import com.ai.assistance.operit.terminal.data.UbuntuRuntimePhase
 import com.ai.assistance.operit.terminal.data.UbuntuRuntimeState
+import com.ai.assistance.operit.terminal.data.UbuntuStopRequester
+import com.ai.assistance.operit.terminal.data.UbuntuUsageState
 import com.ai.assistance.operit.terminal.utils.SourceManager
 import com.ai.assistance.operit.terminal.utils.SSHConfigManager
 import com.ai.assistance.operit.terminal.utils.SSHDServerManager
@@ -126,6 +128,9 @@ class TerminalManager private constructor(
     private val _ubuntuIdlePolicy = MutableStateFlow(loadUbuntuIdlePolicy())
     val ubuntuIdlePolicy: StateFlow<UbuntuIdlePolicy> = _ubuntuIdlePolicy.asStateFlow()
     private val activeHiddenUbuntuOperations = AtomicInteger(0)
+    private val activeUbuntuUiClients = AtomicInteger(0)
+    private val _ubuntuUsageState = MutableStateFlow(UbuntuUsageState())
+    val ubuntuUsageState: StateFlow<UbuntuUsageState> = _ubuntuUsageState.asStateFlow()
     private val _sharedHiddenTerminalState = MutableStateFlow(SharedHiddenTerminalState())
     val sharedHiddenTerminalState: StateFlow<SharedHiddenTerminalState> =
         _sharedHiddenTerminalState.asStateFlow()
@@ -171,6 +176,18 @@ class TerminalManager private constructor(
     fun currentUbuntuRuntimeState(): UbuntuRuntimeState = _ubuntuRuntimeState.value
 
     fun currentUbuntuIdlePolicy(): UbuntuIdlePolicy = _ubuntuIdlePolicy.value
+
+    fun currentUbuntuUsageState(): UbuntuUsageState = _ubuntuUsageState.value
+
+    fun registerUbuntuUiClient() {
+        activeUbuntuUiClients.incrementAndGet()
+        publishUbuntuUsageState()
+    }
+
+    fun unregisterUbuntuUiClient() {
+        activeUbuntuUiClients.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+        publishUbuntuUsageState()
+    }
 
     fun updateUbuntuIdlePolicy(policy: UbuntuIdlePolicy): UbuntuIdlePolicy {
         prefs.edit()
@@ -223,9 +240,47 @@ class TerminalManager private constructor(
             }
         }
 
-    suspend fun stopUbuntu(): UbuntuRuntimeState {
-        cancelUbuntuIdleMonitor()
-        return ubuntuLifecycleMutex.withLock { stopUbuntuLocked() }
+    suspend fun stopUbuntu(
+        requester: UbuntuStopRequester = UbuntuStopRequester.SYSTEM
+    ): UbuntuRuntimeState {
+        return ubuntuLifecycleMutex.withLock {
+            if (_ubuntuRuntimeState.value.phase == UbuntuRuntimePhase.STOPPED) {
+                return@withLock _ubuntuRuntimeState.value
+            }
+            val conflict = stopConflictFor(requester)
+            if (conflict != null) {
+                return@withLock _ubuntuRuntimeState.value.copy(
+                    detail = conflict,
+                    error = conflict
+                )
+            }
+            cancelUbuntuIdleMonitor()
+            stopUbuntuLocked()
+        }
+    }
+
+    private fun stopConflictFor(requester: UbuntuStopRequester): String? {
+        val uiClients = activeUbuntuUiClients.get()
+        val hiddenOperations = activeHiddenUbuntuOperations.get()
+        val hasOtherParticipant =
+            when (requester) {
+                UbuntuStopRequester.USER_INTERFACE ->
+                    hiddenOperations > 0 || uiClients > 1
+                UbuntuStopRequester.AI_TOOL -> uiClients > 0 || hiddenOperations > 0
+                UbuntuStopRequester.SYSTEM -> hiddenOperations > 0
+            }
+        return if (hasOtherParticipant) {
+            context.getString(R.string.ubuntu_runtime_stop_blocked_other_user)
+        } else {
+            null
+        }
+    }
+
+    private fun publishUbuntuUsageState() {
+        _ubuntuUsageState.value = UbuntuUsageState(
+            userInterfaceClients = activeUbuntuUiClients.get(),
+            hiddenAiOperations = activeHiddenUbuntuOperations.get()
+        )
     }
 
     private suspend fun stopUbuntuLocked(): UbuntuRuntimeState {
@@ -1638,22 +1693,25 @@ $prootBindSetup
         timeoutMs: Long = 120000L
     ): HiddenExecResult {
         val terminalType = configuredTerminalType()
-        if (
-            terminalType == TerminalType.LOCAL &&
-                _ubuntuRuntimeState.value.phase != UbuntuRuntimePhase.RUNNING
-        ) {
-            return HiddenExecResult(
-                output = "",
-                exitCode = -1,
-                state = HiddenExecResult.State.RUNTIME_STOPPED,
-                error = UBUNTU_STOPPED_ERROR
-            )
-        }
-
         val tracksUbuntuActivity = terminalType == TerminalType.LOCAL
         val operationId = UUID.randomUUID().toString()
         if (tracksUbuntuActivity) {
-            val activeCount = activeHiddenUbuntuOperations.incrementAndGet()
+            val activeCount =
+                ubuntuLifecycleMutex.withLock {
+                    if (_ubuntuRuntimeState.value.phase != UbuntuRuntimePhase.RUNNING) {
+                        return@withLock null
+                    }
+                    activeHiddenUbuntuOperations.incrementAndGet()
+                }
+            if (activeCount == null) {
+                return HiddenExecResult(
+                    output = "",
+                    exitCode = -1,
+                    state = HiddenExecResult.State.RUNTIME_STOPPED,
+                    error = UBUNTU_STOPPED_ERROR
+                )
+            }
+            publishUbuntuUsageState()
             _sharedHiddenTerminalState.value = SharedHiddenTerminalState(
                 operationId = operationId,
                 command = command.takeLast(MAX_SHARED_COMMAND_CHARS),
@@ -1700,6 +1758,7 @@ $prootBindSetup
         } finally {
             if (tracksUbuntuActivity) {
                 val activeCount = activeHiddenUbuntuOperations.decrementAndGet().coerceAtLeast(0)
+                publishUbuntuUsageState()
                 val current = _sharedHiddenTerminalState.value
                 _sharedHiddenTerminalState.value = current.copy(
                     isActive = activeCount > 0,

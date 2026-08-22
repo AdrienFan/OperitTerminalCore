@@ -25,7 +25,8 @@ import android.view.accessibility.AccessibilityManager
  import android.view.inputmethod.InputConnection
  import android.view.inputmethod.InputMethodManager
  import android.widget.OverScroller
- import com.ai.assistance.operit.terminal.R
+import com.ai.assistance.operit.terminal.R
+import com.ai.assistance.operit.terminal.SharedHiddenTerminalState
  import com.ai.assistance.operit.terminal.view.domain.ansi.AnsiTerminalEmulator
  import com.ai.assistance.operit.terminal.view.domain.ansi.TerminalChar
  import java.io.File
@@ -441,7 +442,12 @@ class CanvasTerminalView @JvmOverloads constructor(
     private var onTabClose: ((String) -> Unit)? = null
     private var onNewTab: (() -> Unit)? = null
     private var onSharedView: (() -> Unit)? = null
+    @Volatile
     private var sharedViewActive: Boolean = false
+    @Volatile
+    private var sharedViewSelected: Boolean = false
+    @Volatile
+    private var sharedTerminalState = SharedHiddenTerminalState()
     @Volatile
     private var tabHitSnapshot = TabHitSnapshot()
     private var tabContentWidth = 0f
@@ -982,6 +988,24 @@ class CanvasTerminalView @JvmOverloads constructor(
         terminalAccessibilityDelegate.notifyContentChanged()
     }
 
+    fun setSharedTerminalViewState(
+        selected: Boolean,
+        state: SharedHiddenTerminalState
+    ) {
+        if (sharedViewSelected == selected && sharedTerminalState == state) return
+        sharedViewSelected = selected
+        sharedTerminalState = state
+        if (selected) {
+            hideSoftKeyboard()
+            handleArrowKeyUp()
+            selectionManager.clearSelection()
+            actionMode?.finish()
+            actionMode = null
+        }
+        requestRender()
+        terminalAccessibilityDelegate.notifyContentChanged()
+    }
+
     fun setImeViewportState(animationOffsetPx: Int, committedBottomInsetPx: Int) {
         val normalizedAnimationOffsetPx = animationOffsetPx.coerceAtLeast(0)
         val normalizedCommittedInsetPx = committedBottomInsetPx.coerceAtLeast(0)
@@ -1326,6 +1350,8 @@ class CanvasTerminalView @JvmOverloads constructor(
         onNewTab = null
         onSharedView = null
         sharedViewActive = false
+        sharedViewSelected = false
+        sharedTerminalState = SharedHiddenTerminalState()
         tabHitSnapshot = TabHitSnapshot()
         pendingScrollToEndAfterNewTab = false
         pendingScrollToEndMinTabCount = 0
@@ -1662,7 +1688,7 @@ class CanvasTerminalView @JvmOverloads constructor(
         val cy = rect.centerY()
         val eyeHalfWidth = rect.width() * 0.27f
         val eyeHalfHeight = rect.height() * 0.16f
-        tabIconPaint.color = if (isActive) 0xFF4DA3FF.toInt() else Color.GRAY
+        tabIconPaint.color = if (isActive) 0xFF00E676.toInt() else Color.GRAY
         val eyeRect = RectF(
             cx - eyeHalfWidth,
             cy - eyeHalfHeight,
@@ -1870,6 +1896,79 @@ class CanvasTerminalView @JvmOverloads constructor(
         }
     }
 
+    private data class SharedRenderLine(val text: String, val color: Int)
+
+    private fun drawSharedTerminalContent(
+        canvas: Canvas,
+        contentTop: Float,
+        contentBottom: Float,
+        viewportWidth: Float
+    ) {
+        val state = sharedTerminalState
+        val density = resources.displayMetrics.density
+        val padding = 16f * density
+        val lineHeight = (textPaint.textSize * 1.45f).coerceAtLeast(18f * density)
+        val baselineOffset = -textPaint.fontMetrics.ascent
+        val availableWidth = (viewportWidth - padding * 2f).coerceAtLeast(1f)
+
+        val statusText =
+            when {
+                state.isActive -> context.getString(R.string.shared_terminal_active)
+                state.operationId == null -> context.getString(R.string.shared_terminal_empty)
+                else -> context.getString(R.string.shared_terminal_finished)
+            }
+        textPaint.color = if (state.isActive) 0xFF00E676.toInt() else Color.GRAY
+        canvas.drawText(statusText, padding, contentTop + padding + baselineOffset, textPaint)
+
+        val bodyLines = mutableListOf<SharedRenderLine>()
+        if (state.command.isNotBlank()) {
+            appendSharedWrappedLines(bodyLines, "\$ ${state.command}", 0xFF8BC34A.toInt(), availableWidth)
+        }
+        if (state.output.isNotBlank()) {
+            appendSharedWrappedLines(bodyLines, state.output, Color.WHITE, availableWidth)
+        }
+        state.error?.takeIf { it.isNotBlank() }?.let { error ->
+            appendSharedWrappedLines(bodyLines, error, 0xFFFF8A80.toInt(), availableWidth)
+        }
+        state.exitCode?.let { exitCode ->
+            appendSharedWrappedLines(bodyLines, "[exit $exitCode]", Color.GRAY, availableWidth)
+        }
+
+        val bodyTop = contentTop + padding + lineHeight * 1.5f
+        val visibleLineCount =
+            ((contentBottom - bodyTop - padding) / lineHeight).toInt().coerceAtLeast(0)
+        val visibleLines = bodyLines.takeLast(visibleLineCount)
+        visibleLines.forEachIndexed { index, line ->
+            textPaint.color = line.color
+            canvas.drawText(
+                line.text,
+                padding,
+                bodyTop + index * lineHeight + baselineOffset,
+                textPaint
+            )
+        }
+    }
+
+    private fun appendSharedWrappedLines(
+        destination: MutableList<SharedRenderLine>,
+        text: String,
+        color: Int,
+        availableWidth: Float
+    ) {
+        text.replace("\r\n", "\n").replace('\r', '\n').split('\n').forEach { logicalLine ->
+            if (logicalLine.isEmpty()) {
+                destination += SharedRenderLine("", color)
+                return@forEach
+            }
+            var remaining = logicalLine
+            while (remaining.isNotEmpty()) {
+                val count = textPaint.breakText(remaining, true, availableWidth, null).coerceAtLeast(1)
+                destination += SharedRenderLine(remaining.take(count), color)
+                remaining = remaining.drop(count)
+            }
+        }
+    }
+
     // === 核心渲染方法 ===
     
     private fun drawTerminal(canvas: Canvas) {
@@ -1890,6 +1989,11 @@ class CanvasTerminalView @JvmOverloads constructor(
             // 2. 顶部标签栏
             drawTabBar(canvas)
             if (viewportHeight <= 0f) {
+                return
+            }
+
+            if (sharedViewSelected) {
+                drawSharedTerminalContent(canvas, contentTop, contentBottom, viewportWidth)
                 return
             }
 
@@ -2340,6 +2444,9 @@ class CanvasTerminalView @JvmOverloads constructor(
         if (handleTabTouch(event)) {
             return true
         }
+        if (sharedViewSelected) {
+            return true
+        }
         var handled = gestureHandler.onTouchEvent(event)
         val action = event.actionMasked
         
@@ -2651,6 +2758,7 @@ class CanvasTerminalView @JvmOverloads constructor(
         
         return object : BaseInputConnection(this, true) {
             override fun commitText(text: CharSequence?, newCursorPosition: Int): Boolean {
+                if (sharedViewSelected) return true
                 text?.let {
                     val normalized = it.toString()
                         .replace("\r\n", "\r")
@@ -2661,6 +2769,7 @@ class CanvasTerminalView @JvmOverloads constructor(
             }
             
             override fun deleteSurroundingText(beforeLength: Int, afterLength: Int): Boolean {
+                if (sharedViewSelected) return true
                 if (beforeLength > 0) {
                     // 发送退格键
                     inputCallback?.invoke("\u007F") // DEL character
@@ -2669,6 +2778,7 @@ class CanvasTerminalView @JvmOverloads constructor(
             }
             
             override fun sendKeyEvent(event: KeyEvent?): Boolean {
+                if (sharedViewSelected) return true
                 event?.let {
                     when (it.action) {
                         KeyEvent.ACTION_DOWN -> {
@@ -2757,6 +2867,7 @@ class CanvasTerminalView @JvmOverloads constructor(
      * 发送方向键的 ANSI 转义序列
      */
     private fun sendArrowKey(keyCode: Int) {
+        if (sharedViewSelected) return
         val escapeSequence = when (keyCode) {
             KeyEvent.KEYCODE_DPAD_UP -> "\u001b[A"    // ESC [ A
             KeyEvent.KEYCODE_DPAD_DOWN -> "\u001b[B"  // ESC [ B
@@ -2771,7 +2882,7 @@ class CanvasTerminalView @JvmOverloads constructor(
      * 检查是否可以显示输入法
      */
     override fun onCheckIsTextEditor(): Boolean {
-        return isFullscreenMode
+        return isFullscreenMode && !sharedViewSelected
     }
     
     /**

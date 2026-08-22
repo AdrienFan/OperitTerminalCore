@@ -16,6 +16,20 @@ data class UbuntuRuntimeState(
     val error: String? = null
 )
 
+enum class UbuntuStopRequester {
+    USER_INTERFACE,
+    AI_TOOL,
+    SYSTEM
+}
+
+data class UbuntuUsageState(
+    val userInterfaceClients: Int = 0,
+    val hiddenAiOperations: Int = 0
+) {
+    val participantCount: Int
+        get() = userInterfaceClients + if (hiddenAiOperations > 0) 1 else 0
+}
+
 enum class UbuntuIdleMode {
     KEEP_RUNNING,
     MINUTES_10,

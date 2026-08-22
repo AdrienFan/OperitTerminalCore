@@ -10,8 +10,12 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import com.ai.assistance.operit.terminal.data.TerminalSessionData
 import com.ai.assistance.operit.terminal.data.UbuntuIdlePolicy
+import com.ai.assistance.operit.terminal.data.UbuntuRuntimePhase
 import com.ai.assistance.operit.terminal.data.UbuntuRuntimeState
+import com.ai.assistance.operit.terminal.data.UbuntuStopRequester
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import android.util.Log
 import com.ai.assistance.operit.terminal.view.domain.ansi.AnsiTerminalEmulator
 
@@ -71,9 +75,16 @@ class TerminalEnv(
         }
     }
 
-    fun onStopUbuntu() {
+    fun onStopUbuntu(onBlocked: (String) -> Unit = {}) {
         terminalManager.coroutineScope.launch {
-            terminalManager.stopUbuntu()
+            val state = terminalManager.stopUbuntu(UbuntuStopRequester.USER_INTERFACE)
+            if (state.phase != UbuntuRuntimePhase.STOPPED) {
+                state.error?.takeIf { it.isNotBlank() }?.let { message ->
+                    withContext(Dispatchers.Main) {
+                        onBlocked(message)
+                    }
+                }
+            }
         }
     }
 

@@ -15,13 +15,10 @@ import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Clear
 import androidx.compose.material.icons.filled.Schedule
@@ -50,8 +47,6 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
-import androidx.compose.ui.window.Dialog
-import androidx.compose.ui.window.DialogProperties
 import com.ai.assistance.operit.terminal.data.CommandHistoryItem
 import com.ai.assistance.operit.terminal.data.UbuntuIdleMode
 import com.ai.assistance.operit.terminal.data.UbuntuIdlePolicy
@@ -60,11 +55,11 @@ import com.ai.assistance.operit.terminal.data.UbuntuRuntimeState
 import com.ai.assistance.operit.terminal.view.canvas.CanvasTerminalOutput
 import com.ai.assistance.operit.terminal.view.canvas.CanvasTerminalScreen
 import com.ai.assistance.operit.terminal.view.canvas.RenderConfig
+import com.ai.assistance.operit.terminal.view.canvas.SHARED_TERMINAL_TAB_ID
 import com.ai.assistance.operit.terminal.view.canvas.TerminalTabRenderItem
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.runtime.snapshots.SnapshotStateList
 import com.ai.assistance.operit.terminal.TerminalEnv
-import com.ai.assistance.operit.terminal.SharedHiddenTerminalState
 import com.ai.assistance.operit.terminal.TerminalManager
 import com.ai.assistance.operit.terminal.utils.TerminalFontConfigManager
 import com.ai.assistance.operit.terminal.utils.VirtualKeyAction
@@ -92,7 +87,8 @@ fun TerminalHome(
     val context = LocalContext.current
     val terminalManager = remember(context) { TerminalManager.getInstance(context) }
     val sharedHiddenState by terminalManager.sharedHiddenTerminalState.collectAsState()
-    var showSharedHiddenTerminal by remember { mutableStateOf(false) }
+    var sharedTerminalTabOpen by remember { mutableStateOf(false) }
+    var sharedTerminalTabSelected by remember { mutableStateOf(false) }
     val keyboardController = LocalSoftwareKeyboardController.current
     val rootView = LocalView.current
     val density = LocalDensity.current
@@ -122,6 +118,13 @@ fun TerminalHome(
         }
         
         onDispose { }
+    }
+
+    DisposableEffect(terminalManager) {
+        terminalManager.registerUbuntuUiClient()
+        onDispose {
+            terminalManager.unregisterUbuntuUiClient()
+        }
     }
 
     DisposableEffect(context, virtualKeyboardConfigManager) {
@@ -174,6 +177,16 @@ fun TerminalHome(
     // 非全屏模式下虚拟键盘显示状态
     var showVirtualKeyboard by remember { mutableStateOf(false) }
     var isDirectInputMode by remember { mutableStateOf(false) }
+
+    val isSharedTerminalSelected = sharedTerminalTabOpen && sharedTerminalTabSelected
+
+    LaunchedEffect(isSharedTerminalSelected) {
+        if (isSharedTerminalSelected) {
+            showVirtualKeyboard = false
+            pendingShowIme = false
+            keyboardController?.hide()
+        }
+    }
 
     var ctrlActive by remember { mutableStateOf(false) }
     var altActive by remember { mutableStateOf(false) }
@@ -248,6 +261,7 @@ fun TerminalHome(
     }
 
     fun sendDirectInput(input: String) {
+        if (isSharedTerminalSelected) return
         val output = if (ctrlActive || altActive) applyModifiers(input) else input
         env.onSendInput(output, false)
         if (ctrlActive || altActive) {
@@ -256,6 +270,7 @@ fun TerminalHome(
     }
 
     fun sendCommandFromInput() {
+        if (isSharedTerminalSelected) return
         val commandText = env.command
         if (ctrlActive || altActive) {
             val output = applyModifiers(commandText)
@@ -268,6 +283,7 @@ fun TerminalHome(
     }
 
     fun toggleDirectInputMode() {
+        if (isSharedTerminalSelected) return
         isDirectInputMode = !isDirectInputMode
         if (isDirectInputMode) {
             // 进入直接输入模式：展开虚拟键盘，清空命令并收起系统键盘
@@ -293,7 +309,7 @@ fun TerminalHome(
     val currentPty = remember(env.currentSessionId, env.sessions) {
         env.sessions.find { it.id == env.currentSessionId }?.pty
     }
-    val tabItems = remember(env.sessions) {
+    val terminalTabItems = remember(env.sessions) {
         val closable = env.sessions.size > 1
         env.sessions.map { session ->
             TerminalTabRenderItem(
@@ -303,11 +319,44 @@ fun TerminalHome(
             )
         }
     }
+    val tabItems = remember(terminalTabItems, sharedTerminalTabOpen, context) {
+        if (sharedTerminalTabOpen) {
+            terminalTabItems +
+                TerminalTabRenderItem(
+                    id = SHARED_TERMINAL_TAB_ID,
+                    title = context.getString(com.ai.assistance.operit.terminal.R.string.shared_terminal_tab_title),
+                    canClose = true
+                )
+        } else {
+            terminalTabItems
+        }
+    }
+    val displayedTabId =
+        if (isSharedTerminalSelected) SHARED_TERMINAL_TAB_ID else env.currentSessionId
+    val onTabClickRequest: (String) -> Unit = { tabId ->
+        if (tabId == SHARED_TERMINAL_TAB_ID) {
+            sharedTerminalTabSelected = true
+        } else {
+            sharedTerminalTabSelected = false
+            env.onSwitchSession(tabId)
+        }
+    }
     val onTabCloseRequest: (String) -> Unit = { sessionId ->
-        if (env.sessions.size > 1) {
+        if (sessionId == SHARED_TERMINAL_TAB_ID) {
+            sharedTerminalTabOpen = false
+            sharedTerminalTabSelected = false
+        } else if (env.sessions.size > 1) {
             sessionToDelete = sessionId
             showDeleteConfirmDialog = true
         }
+    }
+    val onNewTabRequest: () -> Unit = {
+        sharedTerminalTabSelected = false
+        env.onNewSession()
+    }
+    val onSharedViewRequest: () -> Unit = {
+        sharedTerminalTabOpen = true
+        sharedTerminalTabSelected = true
     }
 
     Column(
@@ -333,12 +382,14 @@ fun TerminalHome(
                         onScrollOffsetChanged = { id, offset -> env.saveScrollOffset(id, offset) },
                         getScrollOffset = { id -> env.getScrollOffset(id) },
                         tabs = tabItems,
-                        currentTabId = env.currentSessionId,
-                        onTabClick = env::onSwitchSession,
+                        currentTabId = displayedTabId,
+                        onTabClick = onTabClickRequest,
                         onTabClose = onTabCloseRequest,
-                        onNewTab = env::onNewSession,
-                        onSharedView = { showSharedHiddenTerminal = true },
-                        sharedViewActive = sharedHiddenState.isActive
+                        onNewTab = onNewTabRequest,
+                        onSharedView = onSharedViewRequest,
+                        sharedViewActive = sharedHiddenState.isActive,
+                        sharedViewSelected = isSharedTerminalSelected,
+                        sharedViewState = sharedHiddenState
                     )
                 } else {
                     UbuntuRuntimePanel(
@@ -347,22 +398,24 @@ fun TerminalHome(
                     )
                 }
 
-                Box(
-                    modifier =
-                        Modifier.graphicsLayer {
-                            translationY = -fullscreenImeBottomPx.toFloat()
-                        }
-                ) {
-                    VirtualKeyboard(
-                        onKeyPress = { key -> sendDirectInput(decodeVirtualKeyValue(key)) },
-                        onToggleCtrl = { ctrlActive = !ctrlActive },
-                        onToggleAlt = { altActive = !altActive },
-                        ctrlActive = ctrlActive,
-                        altActive = altActive,
-                        keyRows = virtualKeyboardLayout.rows,
-                        fontSize = fontSize * 0.7f,
-                        padding = padding * 0.5f
-                    )
+                if (!isSharedTerminalSelected) {
+                    Box(
+                        modifier =
+                            Modifier.graphicsLayer {
+                                translationY = -fullscreenImeBottomPx.toFloat()
+                            }
+                    ) {
+                        VirtualKeyboard(
+                            onKeyPress = { key -> sendDirectInput(decodeVirtualKeyValue(key)) },
+                            onToggleCtrl = { ctrlActive = !ctrlActive },
+                            onToggleAlt = { altActive = !altActive },
+                            ctrlActive = ctrlActive,
+                            altActive = altActive,
+                            keyRows = virtualKeyboardLayout.rows,
+                            fontSize = fontSize * 0.7f,
+                            padding = padding * 0.5f
+                        )
+                    }
                 }
             }
         } else {
@@ -392,12 +445,14 @@ fun TerminalHome(
                         onScrollOffsetChanged = { id, offset -> env.saveScrollOffset(id, offset) },
                         getScrollOffset = { id -> env.getScrollOffset(id) },
                         tabs = tabItems,
-                        currentTabId = env.currentSessionId,
-                        onTabClick = env::onSwitchSession,
+                        currentTabId = displayedTabId,
+                        onTabClick = onTabClickRequest,
                         onTabClose = onTabCloseRequest,
-                        onNewTab = env::onNewSession,
-                        onSharedView = { showSharedHiddenTerminal = true },
-                        sharedViewActive = sharedHiddenState.isActive
+                        onNewTab = onNewTabRequest,
+                        onSharedView = onSharedViewRequest,
+                        sharedViewActive = sharedHiddenState.isActive,
+                        sharedViewSelected = isSharedTerminalSelected,
+                        sharedViewState = sharedHiddenState
                     )
                 } else {
                     // 嵌入聊天页时，外层已统一处理 IME；独立终端页则继续使用本地 IME 位移来驱动画布 viewport。
@@ -416,12 +471,14 @@ fun TerminalHome(
                         onScrollOffsetChanged = { id, offset -> env.saveScrollOffset(id, offset) },
                         getScrollOffset = { id -> env.getScrollOffset(id) },
                         tabs = tabItems,
-                        currentTabId = env.currentSessionId,
-                        onTabClick = env::onSwitchSession,
+                        currentTabId = displayedTabId,
+                        onTabClick = onTabClickRequest,
                         onTabClose = onTabCloseRequest,
-                        onNewTab = env::onNewSession,
-                        onSharedView = { showSharedHiddenTerminal = true },
-                        sharedViewActive = sharedHiddenState.isActive
+                        onNewTab = onNewTabRequest,
+                        onSharedView = onSharedViewRequest,
+                        sharedViewActive = sharedHiddenState.isActive,
+                        sharedViewSelected = isSharedTerminalSelected,
+                        sharedViewState = sharedHiddenState
                     )
                 }
 
@@ -434,7 +491,6 @@ fun TerminalHome(
                     // 终端工具栏
                     TerminalToolbar(
                         onInterrupt = env::onInterrupt,
-                        onSendCommand = { env.onSendInput(it, true) },
                         fontSize = fontSize * 0.8f,
                         padding = padding,
                         onNavigateToSetup = onNavigateToSetup,
@@ -442,9 +498,14 @@ fun TerminalHome(
                         runtimeState = env.ubuntuRuntimeState,
                         idlePolicy = env.ubuntuIdlePolicy,
                         onStartUbuntu = env::onStartUbuntu,
-                        onStopUbuntu = env::onStopUbuntu,
+                        onStopUbuntu = {
+                            env.onStopUbuntu { message ->
+                                Toast.makeText(context, message, Toast.LENGTH_LONG).show()
+                            }
+                        },
                         onIdlePolicyChange = env::onUbuntuIdlePolicyChange,
                         isDirectInputMode = isDirectInputMode,
+                        readOnlySharedView = isSharedTerminalSelected,
                         showVirtualKeyboard = showVirtualKeyboard,
                         onToggleVirtualKeyboard = { showVirtualKeyboard = !showVirtualKeyboard },
                         onToggleInputMode = { toggleDirectInputMode() }
@@ -453,6 +514,7 @@ fun TerminalHome(
                     // 当前输入行：直接输入映射模式下隐藏（按图示仅保留工具栏右侧快捷按钮）
                     if (
                         !isDirectInputMode &&
+                            !isSharedTerminalSelected &&
                             env.ubuntuRuntimeState.phase == UbuntuRuntimePhase.RUNNING
                     ) {
                         Row(
@@ -526,7 +588,7 @@ fun TerminalHome(
                         }
                     }
 
-                    if (showVirtualKeyboard) {
+                    if (showVirtualKeyboard && !isSharedTerminalSelected) {
                         VirtualKeyboard(
                             onKeyPress = { key -> sendDirectInput(decodeVirtualKeyValue(key)) },
                             onToggleCtrl = { ctrlActive = !ctrlActive },
@@ -541,13 +603,6 @@ fun TerminalHome(
                 }
             }
         }
-    }
-
-    if (showSharedHiddenTerminal) {
-        SharedHiddenTerminalDialog(
-            state = sharedHiddenState,
-            onDismiss = { showSharedHiddenTerminal = false }
-        )
     }
 
     // 删除确认弹窗
@@ -605,108 +660,6 @@ fun TerminalHome(
             titleContentColor = Color.White,
             textContentColor = Color.Gray
         )
-    }
-}
-
-@Composable
-private fun SharedHiddenTerminalDialog(
-    state: SharedHiddenTerminalState,
-    onDismiss: () -> Unit
-) {
-    val scrollState = rememberScrollState()
-    LaunchedEffect(state.command, state.output, state.error) {
-        scrollState.scrollTo(scrollState.maxValue)
-    }
-
-    Dialog(
-        onDismissRequest = onDismiss,
-        properties = DialogProperties(usePlatformDefaultWidth = false)
-    ) {
-        Surface(
-            modifier = Modifier.fillMaxSize(),
-            color = Color.Black
-        ) {
-            Column(modifier = Modifier.fillMaxSize()) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(Color(0xFF2D2D2D))
-                        .padding(horizontal = 16.dp, vertical = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "●",
-                        color = if (state.isActive) Color(0xFF4DA3FF) else Color.Gray,
-                        fontSize = 14.sp
-                    )
-                    Text(
-                        text = "  兰儿 Ubuntu 共享窗口 · 只读",
-                        color = Color.White,
-                        fontWeight = FontWeight.SemiBold,
-                        modifier = Modifier.weight(1f)
-                    )
-                    TextButton(onClick = onDismiss) {
-                        Text("关闭", color = Color.White)
-                    }
-                }
-
-                SelectionContainer {
-                    Column(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .verticalScroll(scrollState)
-                            .padding(16.dp)
-                    ) {
-                        Text(
-                            text = when {
-                                state.isActive -> "兰儿正在操作 Ubuntu"
-                                state.operationId == null -> "暂无共享操作"
-                                else -> "最近一次操作已结束"
-                            },
-                            color = if (state.isActive) Color(0xFF4DA3FF) else Color.Gray,
-                            fontFamily = FontFamily.Monospace,
-                            fontSize = 13.sp
-                        )
-                        if (state.command.isNotBlank()) {
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                text = "\$ ${state.command}",
-                                color = Color(0xFF8BC34A),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 14.sp
-                            )
-                        }
-                        if (state.output.isNotBlank()) {
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                text = state.output,
-                                color = Color.White,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 14.sp
-                            )
-                        }
-                        state.error?.let { error ->
-                            Spacer(Modifier.height(8.dp))
-                            Text(
-                                text = error,
-                                color = Color(0xFFFF8A80),
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 13.sp
-                            )
-                        }
-                        state.exitCode?.let { exitCode ->
-                            Spacer(Modifier.height(12.dp))
-                            Text(
-                                text = "[exit $exitCode]",
-                                color = Color.Gray,
-                                fontFamily = FontFamily.Monospace,
-                                fontSize = 12.sp
-                            )
-                        }
-                    }
-                }
-            }
-        }
     }
 }
 
@@ -799,7 +752,6 @@ private fun UbuntuRuntimePanel(
 @Composable
 private fun TerminalToolbar(
     onInterrupt: () -> Unit,
-    onSendCommand: (String) -> Unit,
     fontSize: androidx.compose.ui.unit.TextUnit,
     padding: androidx.compose.ui.unit.Dp,
     onNavigateToSetup: () -> Unit,
@@ -810,6 +762,7 @@ private fun TerminalToolbar(
     onStopUbuntu: () -> Unit,
     onIdlePolicyChange: (UbuntuIdlePolicy) -> Unit,
     isDirectInputMode: Boolean,
+    readOnlySharedView: Boolean,
     showVirtualKeyboard: Boolean,
     onToggleVirtualKeyboard: () -> Unit,
     onToggleInputMode: () -> Unit
@@ -841,6 +794,7 @@ private fun TerminalToolbar(
         ) {
             if (
                 !isDirectInputMode &&
+                    !readOnlySharedView &&
                     runtimeState.phase == UbuntuRuntimePhase.RUNNING
             ) {
                 // Ctrl+C 中断按钮
@@ -949,7 +903,7 @@ private fun TerminalToolbar(
 
             // 环境配置按钮
             Surface(
-                modifier = Modifier.clickable {
+                modifier = Modifier.clickable(enabled = !readOnlySharedView) {
                     if (runtimeState.phase == UbuntuRuntimePhase.RUNNING) {
                         onNavigateToSetup()
                     } else {
@@ -960,7 +914,7 @@ private fun TerminalToolbar(
                         ).show()
                     }
                 },
-                color = Color(0xFF4A4A4A),
+                color = if (readOnlySharedView) Color(0xFF303030) else Color(0xFF4A4A4A),
                 shape = RoundedCornerShape(6.dp)
             ) {
                 Row(
@@ -969,7 +923,7 @@ private fun TerminalToolbar(
                 ) {
                     Text(
                         text = context.getString(com.ai.assistance.operit.terminal.R.string.environment_setup),
-                        color = Color.White,
+                        color = if (readOnlySharedView) Color.Gray else Color.White,
                         fontFamily = FontFamily.Default,
                         fontSize = fontSize,
                         fontWeight = FontWeight.Medium
@@ -977,7 +931,7 @@ private fun TerminalToolbar(
                 }
             }
 
-            if (isDirectInputMode) {
+            if (isDirectInputMode && !readOnlySharedView) {
                 Surface(
                     modifier = Modifier.clickable { onToggleVirtualKeyboard() },
                     color = if (showVirtualKeyboard) Color(0xFF4A4A4A) else Color(0xFF3A3A3A),

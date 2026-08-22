@@ -4,7 +4,10 @@ import android.view.MotionEvent
 import androidx.compose.runtime.*
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.viewinterop.AndroidView
+import com.ai.assistance.operit.terminal.SharedHiddenTerminalState
 import com.ai.assistance.operit.terminal.view.domain.ansi.AnsiTerminalEmulator
+
+const val SHARED_TERMINAL_TAB_ID = "ai_limbs_shared_terminal"
 
 /**
  * Compose集成桥接
@@ -29,7 +32,9 @@ fun CanvasTerminalScreen(
     onTabClose: ((String) -> Unit)? = null,
     onNewTab: (() -> Unit)? = null,
     onSharedView: (() -> Unit)? = null,
-    sharedViewActive: Boolean = false
+    sharedViewActive: Boolean = false,
+    sharedViewSelected: Boolean = false,
+    sharedViewState: SharedHiddenTerminalState = SharedHiddenTerminalState()
 ) {
     AndroidView(
         factory = { context ->
@@ -48,6 +53,7 @@ fun CanvasTerminalScreen(
                     tabs, currentTabId, onTabClick, onTabClose, onNewTab,
                     onSharedView, sharedViewActive
                 )
+                setSharedTerminalViewState(sharedViewSelected, sharedViewState)
                 
                 // 全屏模式下自动请求焦点
                 post {
@@ -80,6 +86,7 @@ fun CanvasTerminalScreen(
                 tabs, currentTabId, onTabClick, onTabClose, onNewTab,
                 onSharedView, sharedViewActive
             )
+            view.setSharedTerminalViewState(sharedViewSelected, sharedViewState)
         },
         onRelease = { view ->
             // 在视图被移除时释放资源，避免持有渲染线程和监听器引用
@@ -189,7 +196,9 @@ fun CanvasTerminalOutput(
     onTabClose: ((String) -> Unit)? = null,
     onNewTab: (() -> Unit)? = null,
     onSharedView: (() -> Unit)? = null,
-    sharedViewActive: Boolean = false
+    sharedViewActive: Boolean = false,
+    sharedViewSelected: Boolean = false,
+    sharedViewState: SharedHiddenTerminalState = SharedHiddenTerminalState()
 ) {
     AndroidView(
         factory = { context ->
@@ -208,6 +217,7 @@ fun CanvasTerminalOutput(
                     tabs, currentTabId, onTabClick, onTabClose, onNewTab,
                     onSharedView, sharedViewActive
                 )
+                setSharedTerminalViewState(sharedViewSelected, sharedViewState)
                 
                 // 请求父容器不要拦截触摸事件，让终端视图处理滚动手势
                 setOnTouchListener { v, event ->
@@ -235,6 +245,7 @@ fun CanvasTerminalOutput(
                 tabs, currentTabId, onTabClick, onTabClose, onNewTab,
                 onSharedView, sharedViewActive
             )
+            view.setSharedTerminalViewState(sharedViewSelected, sharedViewState)
         },
         onRelease = { view ->
             // 在视图被移除时释放资源，避免持有渲染线程和监听器引用
