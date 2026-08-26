@@ -189,6 +189,74 @@ class TerminalManager private constructor(
         publishUbuntuUsageState()
     }
 
+    suspend fun registerHiddenAiOperation(): Boolean {
+        val registered = ubuntuLifecycleMutex.withLock {
+            if (_ubuntuRuntimeState.value.phase != UbuntuRuntimePhase.RUNNING) {
+                false
+            } else {
+                activeHiddenUbuntuOperations.incrementAndGet()
+                true
+            }
+        }
+        if (registered) {
+            publishUbuntuUsageState()
+            refreshSharedHiddenActivity(activeHiddenUbuntuOperations.get())
+            recordUbuntuActivity()
+        }
+        return registered
+    }
+
+    fun unregisterHiddenAiOperation() {
+        val activeCount =
+            activeHiddenUbuntuOperations.updateAndGet { current -> (current - 1).coerceAtLeast(0) }
+        publishUbuntuUsageState()
+        refreshSharedHiddenActivity(activeCount)
+        recordUbuntuActivity()
+    }
+
+    fun beginSharedHiddenOperation(command: String): String {
+        val operationId = UUID.randomUUID().toString()
+        val activeCount = activeHiddenUbuntuOperations.get()
+        _sharedHiddenTerminalState.value = SharedHiddenTerminalState(
+            operationId = operationId,
+            command = command.takeLast(MAX_SHARED_COMMAND_CHARS),
+            isActive = activeCount > 0,
+            activeOperationCount = activeCount,
+            updatedAtMillis = System.currentTimeMillis()
+        )
+        return operationId
+    }
+
+    fun appendSharedHiddenOperationOutput(operationId: String, chunk: String) {
+        if (chunk.isEmpty()) return
+        val current = _sharedHiddenTerminalState.value
+        if (current.operationId != operationId) return
+        val separator = if (current.output.isNotEmpty()) "\n" else ""
+        _sharedHiddenTerminalState.value = current.copy(
+            output = (current.output + separator + chunk).takeLast(MAX_SHARED_OUTPUT_CHARS),
+            updatedAtMillis = System.currentTimeMillis()
+        )
+    }
+
+    fun finishSharedHiddenOperation(operationId: String, output: String?, error: String?) {
+        val current = _sharedHiddenTerminalState.value
+        if (current.operationId != operationId) return
+        _sharedHiddenTerminalState.value = current.copy(
+            output = output?.takeLast(MAX_SHARED_OUTPUT_CHARS) ?: current.output,
+            error = error?.takeIf { it.isNotBlank() },
+            updatedAtMillis = System.currentTimeMillis()
+        )
+    }
+
+    private fun refreshSharedHiddenActivity(activeCount: Int) {
+        val current = _sharedHiddenTerminalState.value
+        _sharedHiddenTerminalState.value = current.copy(
+            isActive = activeCount > 0,
+            activeOperationCount = activeCount,
+            updatedAtMillis = System.currentTimeMillis()
+        )
+    }
+
     fun updateUbuntuIdlePolicy(policy: UbuntuIdlePolicy): UbuntuIdlePolicy {
         prefs.edit()
             .putString(KEY_UBUNTU_IDLE_MODE, policy.mode.name)
@@ -433,13 +501,23 @@ class TerminalManager private constructor(
         createNewSessionInternal(
             title = title,
             terminalType = configuredTerminalType(),
-            allowDuringStart = false
+            allowDuringStart = false,
+            preserveCurrentSession = false
+        )
+
+    suspend fun createBackgroundSession(title: String? = null): TerminalSessionData =
+        createNewSessionInternal(
+            title = title,
+            terminalType = TerminalType.LOCAL,
+            allowDuringStart = false,
+            preserveCurrentSession = true
         )
 
     private suspend fun createNewSessionInternal(
         title: String?,
         terminalType: TerminalType,
-        allowDuringStart: Boolean
+        allowDuringStart: Boolean,
+        preserveCurrentSession: Boolean = false
     ): TerminalSessionData {
         if (terminalType == TerminalType.LOCAL) {
             val phase = _ubuntuRuntimeState.value.phase
@@ -452,7 +530,11 @@ class TerminalManager private constructor(
             recordUbuntuActivity()
         }
 
+        val previousSessionId = if (preserveCurrentSession) terminalState.value.currentSessionId else null
         val newSession = sessionManager.createNewSession(title, terminalType)
+        if (previousSessionId != null && previousSessionId != newSession.id) {
+            sessionManager.switchToSession(previousSessionId)
+        }
 
         // 异步初始化会话
         coroutineScope.launch {
@@ -704,6 +786,33 @@ class TerminalManager private constructor(
         }
     }
 
+    fun sendInputToSession(sessionId: String, input: String) {
+        coroutineScope.launch(Dispatchers.IO) {
+            sendInputToSessionNow(sessionId, input)
+        }
+    }
+
+    suspend fun sendInputToSessionNow(sessionId: String, input: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val session = sessionManager.getSession(sessionId) ?: return@withContext false
+            if (session.terminalType == TerminalType.LOCAL) recordUbuntuActivity()
+            try {
+                if (session.isWaitingForInteractiveInput) {
+                    sessionManager.updateSession(session.id) {
+                        it.copy(isWaitingForInteractiveInput = false)
+                    }
+                }
+                writeInputToKernel(session, input, "session-direct-input")
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Error sending input to session $sessionId", e)
+                false
+            }
+        }
+
+    fun isSessionWaitingForInput(sessionId: String): Boolean =
+        sessionManager.getSession(sessionId)?.isWaitingForInteractiveInput == true
+
     /**
      * 发送中断信号
      */
@@ -723,6 +832,26 @@ class TerminalManager private constructor(
             }
         }
     }
+
+    fun sendInterruptSignalToSession(sessionId: String) {
+        coroutineScope.launch(Dispatchers.IO) {
+            sendInterruptSignalToSessionNow(sessionId)
+        }
+    }
+
+    suspend fun sendInterruptSignalToSessionNow(sessionId: String): Boolean =
+        withContext(Dispatchers.IO) {
+            val session = sessionManager.getSession(sessionId) ?: return@withContext false
+            try {
+                if (session.terminalType == TerminalType.LOCAL) recordUbuntuActivity()
+                writeInputToKernel(session, "\u0003", "session-interrupt")
+                Log.d(TAG, "Sent interrupt signal (Ctrl+C) to session $sessionId")
+                true
+            } catch (e: Exception) {
+                Log.e(TAG, "Error sending interrupt signal to session $sessionId", e)
+                false
+            }
+        }
 
     private fun initializeSession(sessionId: String) {
         coroutineScope.launch {
