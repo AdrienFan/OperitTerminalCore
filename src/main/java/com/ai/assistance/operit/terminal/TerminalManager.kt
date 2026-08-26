@@ -530,11 +530,11 @@ class TerminalManager private constructor(
             recordUbuntuActivity()
         }
 
-        val previousSessionId = if (preserveCurrentSession) terminalState.value.currentSessionId else null
-        val newSession = sessionManager.createNewSession(title, terminalType)
-        if (previousSessionId != null && previousSessionId != newSession.id) {
-            sessionManager.switchToSession(previousSessionId)
-        }
+        val newSession = sessionManager.createNewSession(
+            title = title,
+            terminalType = terminalType,
+            select = !preserveCurrentSession
+        )
 
         // 异步初始化会话
         coroutineScope.launch {
