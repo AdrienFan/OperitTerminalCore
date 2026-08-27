@@ -118,13 +118,28 @@ class OutputProcessor(
                 
                 // 然后检查是否是提示符
                 val cleanContent = AnsiUtils.stripAnsi(bufferContent)
-                
+
+                // AI Limbs 首次前台启动可能在普通 shell prompt 出现前展示开发环境选择菜单。
+                // 这个菜单本身已经证明 Ubuntu/PTY 已经就绪，因此不能继续阻塞 Session 初始化。
+                val isDevelopmentSetupPrompt =
+                    session.initState == SessionInitState.AWAITING_FIRST_PROMPT &&
+                        cleanContent.contains("请选择 [1/2/3]")
+                if (isDevelopmentSetupPrompt) {
+                    Log.d(TAG, "AI Limbs development setup prompt reached. Session is now ready.")
+                    session.rawBuffer.clear()
+                    sessionManager.updateSession(sessionId) { current ->
+                        current.copy(initState = SessionInitState.READY)
+                    }
+                    handleInteractivePrompt(sessionId, cleanContent, sessionManager)
+                    break
+                }
+
                 // 检查是否是普通 shell 提示符
                 val isShellPrompt = isPrompt(cleanContent)
-                
+
                 // 使用 PTY 模式检测是否在等待输入
                 val isWaitingInput = isInteractivePrompt(cleanContent, sessionId, sessionManager)
-                
+
                 if (isShellPrompt || isWaitingInput) {
                     Log.d(TAG, "Processing remaining buffer as interactive/shell prompt: '$bufferContent'")
                     // Since this is not a newline-terminated line, the justHandledCarriageReturn
