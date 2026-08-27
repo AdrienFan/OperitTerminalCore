@@ -71,7 +71,7 @@ class TerminalEnv(
     fun onInterrupt() = terminalManager.sendInterruptSignal()
     fun onStartUbuntu() {
         terminalManager.coroutineScope.launch {
-            terminalManager.startUbuntu()
+            terminalManager.startUbuntu(offerDevelopmentPrompt = true)
         }
     }
 

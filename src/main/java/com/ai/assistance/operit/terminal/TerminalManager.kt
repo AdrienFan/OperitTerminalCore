@@ -10,6 +10,7 @@ import java.nio.file.Files
 import kotlinx.coroutines.launch
 import java.nio.file.Paths
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Job
@@ -81,6 +82,7 @@ class TerminalManager private constructor(
     private val filesDir: File = context.filesDir
     private val usrDir: File = File(filesDir, "usr")
     private val binDir: File = File(usrDir, "bin")
+    private val ubuntuRootfsDir: File = File(usrDir, "var/lib/proot-distro/installed-rootfs/ubuntu")
     private val nativeLibDir: String = context.applicationInfo.nativeLibraryDir
     private val activeSessions = ConcurrentHashMap<String, TerminalSession>()
     private val closingSessions = ConcurrentHashMap.newKeySet<String>()
@@ -128,6 +130,8 @@ class TerminalManager private constructor(
     private val _ubuntuIdlePolicy = MutableStateFlow(loadUbuntuIdlePolicy())
     val ubuntuIdlePolicy: StateFlow<UbuntuIdlePolicy> = _ubuntuIdlePolicy.asStateFlow()
     private val activeHiddenUbuntuOperations = AtomicInteger(0)
+    private val aiLimbsDevelopmentPromptAllowed = AtomicBoolean(false)
+    private val aiLimbsDevelopmentPromptOffered = AtomicBoolean(false)
     private val activeUbuntuUiClients = AtomicInteger(0)
     private val _ubuntuUsageState = MutableStateFlow(UbuntuUsageState())
     val ubuntuUsageState: StateFlow<UbuntuUsageState> = _ubuntuUsageState.asStateFlow()
@@ -177,7 +181,31 @@ class TerminalManager private constructor(
 
     fun currentUbuntuIdlePolicy(): UbuntuIdlePolicy = _ubuntuIdlePolicy.value
 
-    fun currentUbuntuUsageState(): UbuntuUsageState = _ubuntuUsageState.value
+    fun currentUbuntuUsageState(): UbuntuUsageState {
+        val current = _ubuntuUsageState.value
+        return if (isAiLimbsBootstrapActive() && current.hiddenAiOperations == 0) {
+            current.copy(hiddenAiOperations = 1)
+        } else {
+            current
+        }
+    }
+
+    private fun shouldOfferDevelopmentEnvironmentPrompt(sessionId: String): Boolean {
+        val session = sessionManager.getSession(sessionId) ?: return false
+        if (session.terminalType != TerminalType.LOCAL || session.isBackground) return false
+        if (!aiLimbsDevelopmentPromptAllowed.get()) return false
+        return aiLimbsDevelopmentPromptOffered.compareAndSet(false, true)
+    }
+
+    private fun isAiLimbsBootstrapActive(): Boolean {
+        val lockDir = File(ubuntuRootfsDir, "var/lock/ai-limbs-bootstrap.lock")
+        if (!lockDir.isDirectory) return false
+        val pid = runCatching { File(lockDir, "pid").readText().trim().toInt() }.getOrNull() ?: return false
+        val procDir = File("/proc/$pid")
+        if (!procDir.exists()) return false
+        val cmdline = runCatching { File(procDir, "cmdline").readText() }.getOrDefault("")
+        return cmdline.contains("ai_limbs_bootstrap") || cmdline.contains("/usr/local/lib/ai-limbs/bootstrap.sh") || cmdline.contains("installer-v")
+    }
 
     fun registerUbuntuUiClient() {
         activeUbuntuUiClients.incrementAndGet()
@@ -268,7 +296,7 @@ class TerminalManager private constructor(
         return policy
     }
 
-    suspend fun startUbuntu(): UbuntuRuntimeState =
+    suspend fun startUbuntu(offerDevelopmentPrompt: Boolean = false): UbuntuRuntimeState =
         ubuntuLifecycleMutex.withLock {
             if (_ubuntuRuntimeState.value.phase == UbuntuRuntimePhase.RUNNING) {
                 recordUbuntuActivity()
@@ -284,6 +312,8 @@ class TerminalManager private constructor(
             }
 
             updateUbuntuRuntime(UbuntuRuntimePhase.STARTING, "Ubuntu is starting.")
+            aiLimbsDevelopmentPromptAllowed.set(offerDevelopmentPrompt)
+            aiLimbsDevelopmentPromptOffered.set(false)
             try {
                 if (!initializeEnvironment()) {
                     throw IllegalStateException("Ubuntu environment preparation failed.")
@@ -329,7 +359,7 @@ class TerminalManager private constructor(
 
     private fun stopConflictFor(requester: UbuntuStopRequester): String? {
         val uiClients = activeUbuntuUiClients.get()
-        val hiddenOperations = activeHiddenUbuntuOperations.get()
+        val hiddenOperations = activeHiddenUbuntuOperations.get() + if (isAiLimbsBootstrapActive()) 1 else 0
         val hasOtherParticipant =
             when (requester) {
                 UbuntuStopRequester.USER_INTERFACE ->
@@ -510,14 +540,16 @@ class TerminalManager private constructor(
             title = title,
             terminalType = TerminalType.LOCAL,
             allowDuringStart = false,
-            preserveCurrentSession = true
+            preserveCurrentSession = true,
+            isBackground = true
         )
 
     private suspend fun createNewSessionInternal(
         title: String?,
         terminalType: TerminalType,
         allowDuringStart: Boolean,
-        preserveCurrentSession: Boolean = false
+        preserveCurrentSession: Boolean = false,
+        isBackground: Boolean = false
     ): TerminalSessionData {
         if (terminalType == TerminalType.LOCAL) {
             val phase = _ubuntuRuntimeState.value.phase
@@ -533,7 +565,8 @@ class TerminalManager private constructor(
         val newSession = sessionManager.createNewSession(
             title = title,
             terminalType = terminalType,
-            select = !preserveCurrentSession
+            select = !preserveCurrentSession,
+            isBackground = isBackground
         )
 
         // 异步初始化会话
@@ -567,6 +600,23 @@ class TerminalManager private constructor(
     fun switchToSession(sessionId: String) {
         sessionManager.switchToSession(sessionId)
     }
+
+    suspend fun prepareDevelopmentEnvironmentInstaller(): Boolean =
+        withContext(Dispatchers.IO) {
+            runCatching {
+                val source = File(filesDir, "ai_limbs_installer.sh")
+                require(source.isFile) { "Bundled AI Limbs installer asset is missing." }
+                val targetDir = File(ubuntuRootfsDir, "usr/local/lib/ai-limbs")
+                targetDir.mkdirs()
+                val target = File(targetDir, "installer-v1.sh")
+                source.copyTo(target, overwrite = true)
+                target.setExecutable(true, false)
+                true
+            }.getOrElse { error ->
+                Log.e(TAG, "Failed to stage AI Limbs development environment installer", error)
+                false
+            }
+        }
 
     /**
      * 关闭会话
@@ -975,7 +1025,7 @@ class TerminalManager private constructor(
                     SSHTerminalProvider(context, sshConfig, this)
                 } else {
                     Log.d(TAG, "Creating singleton local terminal provider")
-                    LocalTerminalProvider(context)
+                    LocalTerminalProvider(context, ::shouldOfferDevelopmentEnvironmentPrompt)
                 }
                 provider.connect().getOrThrow()
                 terminalProvider = provider
@@ -1190,15 +1240,25 @@ class TerminalManager private constructor(
         try {
             val assets = listOf(
                 UBUNTU_FILENAME,
-                "setup_fake_sysdata.sh"
+                "setup_fake_sysdata.sh",
+                "ai_limbs_bootstrap.sh",
+                "ai_limbs_installer.sh",
+                "ail-tool.py",
+                "ail-status.sh",
+                "ail-preflight.sh",
+                "ail-cloud-build.sh",
+                "ail-cloud-runs.sh",
+                "ail-cloud-watch.sh",
+                "laner-edit.sh"
             )
             assets.forEach { assetName ->
                 val assetFile = File(filesDir, assetName)
                 // 强制更新脚本文件，大文件只在不存在时提取
-                val shouldExtract = !assetFile.exists() || assetName == "setup_fake_sysdata.sh"
+                val isTextScript = assetName.endsWith(".sh") || assetName.endsWith(".py")
+                val shouldExtract = !assetFile.exists() || isTextScript
 
                 if (shouldExtract) {
-                    if (assetName.endsWith(".sh")) {
+                    if (isTextScript) {
                         context.assets.open(assetName).use { input ->
                             val raw = input.readBytes()
                             val text = raw.toString(Charsets.UTF_8)
@@ -1340,7 +1400,7 @@ EOF
                   HOME=/root \
                   TERM=xterm-256color \
                   LANG=en_US.UTF-8 \
-                  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                  PATH=/root/laner/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                   /bin/bash --noprofile --norc -c 'exit 0' 2>&1
             )"
             LAST_PROOT_PROBE_STATUS="${'$'}?"
@@ -1356,7 +1416,7 @@ EOF
                   HOME=/root \
                   TERM=xterm-256color \
                   LANG=en_US.UTF-8 \
-                  PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                  PATH=/root/laner/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                   /bin/bash --noprofile --norc -c 'exit 0' 2>&1
             )"
             LAST_PROOT_PROBE_STATUS="${'$'}?"
@@ -1401,7 +1461,7 @@ EOF
               HOME=/root \
               TERM=xterm-256color \
               LANG=en_US.UTF-8 \
-              PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+              PATH=/root/laner/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
               /bin/bash --noprofile --norc -c 'exit 0' >/dev/null 2>&1
         }
         probe_and_append_bind_arg(){
@@ -1546,6 +1606,57 @@ EOF
         }
         """.trimIndent()
 
+        val installAiLimbsAssets = """
+        install_ai_limbs_assets(){
+          AI_LIB_DIR="${'$'}UBUNTU_PATH/usr/local/lib/ai-limbs"
+          AI_STATE_DIR="${'$'}UBUNTU_PATH/etc/ai-limbs"
+          LANER_ROOT="${'$'}UBUNTU_PATH/root/laner"
+          LANER_BIN="${'$'}LANER_ROOT/bin"
+          "${'$'}BIN/busybox" mkdir -p "${'$'}AI_LIB_DIR" "${'$'}AI_STATE_DIR" "${'$'}LANER_BIN" \
+            "${'$'}LANER_ROOT/docs" "${'$'}LANER_ROOT/projects" "${'$'}LANER_ROOT/tools" \
+            "${'$'}LANER_ROOT/scripts" "${'$'}LANER_ROOT/downloads" "${'$'}LANER_ROOT/reference" \
+            "${'$'}LANER_ROOT/logs" "${'$'}LANER_ROOT/tmp"
+
+          "${'$'}BIN/busybox" cp "${'$'}HOME/ai_limbs_bootstrap.sh" "${'$'}AI_LIB_DIR/bootstrap.sh"
+          AI_STATE_FILE="${'$'}AI_STATE_DIR/environment-state.json"
+          AI_INSTALLER="${'$'}AI_LIB_DIR/installer-v1.sh"
+          AI_INSTALLER_NEEDED=1
+          if [ -f "${'$'}AI_STATE_FILE" ] && \
+             "${'$'}BIN/busybox" grep -q '"environment_version":1' "${'$'}AI_STATE_FILE"; then
+            if "${'$'}BIN/busybox" grep -q '"status":"complete"' "${'$'}AI_STATE_FILE" || \
+               "${'$'}BIN/busybox" grep -q '"choice":"declined"' "${'$'}AI_STATE_FILE"; then
+              AI_INSTALLER_NEEDED=0
+            fi
+          fi
+          if [ "${'$'}AI_INSTALLER_NEEDED" = "1" ]; then
+            "${'$'}BIN/busybox" cp "${'$'}HOME/ai_limbs_installer.sh" "${'$'}AI_INSTALLER"
+            "${'$'}BIN/busybox" chmod 755 "${'$'}AI_INSTALLER"
+          else
+            "${'$'}BIN/busybox" rm -f "${'$'}AI_INSTALLER"
+          fi
+
+          echo "AI_LIMBS_PREFERRED_APT_SOURCE='${aptSource.url}'" > "${'$'}AI_STATE_DIR/bootstrap-sources.env"
+          echo "AI_LIMBS_PREFERRED_PIP_SOURCE='${pipSource.url}'" >> "${'$'}AI_STATE_DIR/bootstrap-sources.env"
+          echo "AI_LIMBS_PREFERRED_NPM_SOURCE='${npmSource.url}'" >> "${'$'}AI_STATE_DIR/bootstrap-sources.env"
+
+          "${'$'}BIN/busybox" cp "${'$'}HOME/ail-tool.py" "${'$'}LANER_BIN/ail-tool"
+          "${'$'}BIN/busybox" cp "${'$'}HOME/ail-status.sh" "${'$'}LANER_BIN/ail-status"
+          "${'$'}BIN/busybox" cp "${'$'}HOME/ail-preflight.sh" "${'$'}LANER_BIN/ail-preflight"
+          "${'$'}BIN/busybox" cp "${'$'}HOME/ail-cloud-build.sh" "${'$'}LANER_BIN/ail-cloud-build"
+          "${'$'}BIN/busybox" cp "${'$'}HOME/ail-cloud-runs.sh" "${'$'}LANER_BIN/ail-cloud-runs"
+          "${'$'}BIN/busybox" cp "${'$'}HOME/ail-cloud-watch.sh" "${'$'}LANER_BIN/ail-cloud-watch"
+          "${'$'}BIN/busybox" cp "${'$'}HOME/laner-edit.sh" "${'$'}LANER_BIN/laner-edit"
+          "${'$'}BIN/busybox" chmod 755 "${'$'}AI_LIB_DIR/bootstrap.sh" "${'$'}LANER_BIN"/*
+
+          BASHRC="${'$'}UBUNTU_PATH/root/.bashrc"
+          "${'$'}BIN/busybox" touch "${'$'}BASHRC"
+          if ! "${'$'}BIN/busybox" grep -q 'AI Limbs standard PATH' "${'$'}BASHRC"; then
+            echo '# AI Limbs standard PATH' >> "${'$'}BASHRC"
+            echo 'export PATH="/root/laner/bin:${'$'}PATH"' >> "${'$'}BASHRC"
+          fi
+        }
+        """.trimIndent()
+
         val configureSources = """
         configure_sources(){
           # 配置APT源
@@ -1554,6 +1665,7 @@ EOF
         deb ${aptSource.url} noble main restricted universe multiverse
         deb ${aptSource.url} noble-updates main restricted universe multiverse
         deb ${aptSource.url} noble-backports main restricted universe multiverse
+        deb ${aptSource.url} noble-security main restricted universe multiverse
         EOF
           
           # 配置Pip/Uv源
@@ -1603,6 +1715,7 @@ EOF
         val loginUbuntu = """
         login_ubuntu(){
           COMMAND_TO_EXEC="$1"
+          install_ai_limbs_assets
           if [ -z "${'$'}COMMAND_TO_EXEC" ]; then
             COMMAND_TO_EXEC="/bin/bash -il"
           fi
@@ -1664,7 +1777,7 @@ EOF
         "${'$'}BIN/busybox" mount --bind /data/local/tmp "${'$'}UBUNTU_PATH/data/local/tmp" 2>/dev/null || true
         "${'$'}BIN/busybox" mount --bind "${'$'}HOME_DIR" "${'$'}UBUNTU_PATH${'$'}HOME_DIR" 2>/dev/null || true
         COMMAND_TO_EXEC="$(cat "${'$'}CMD_FILE" 2>/dev/null)"
-        "${'$'}BIN/busybox" chroot "${'$'}UBUNTU_PATH" /usr/bin/env -i HOME=/root TERM=xterm-256color LANG=en_US.UTF-8 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "COMMAND_TO_EXEC=${'$'}COMMAND_TO_EXEC" "OPERIT_UID=${'$'}OPERIT_UID" "OPERIT_GID=${'$'}OPERIT_GID" "OPERIT_GROUPS=${'$'}OPERIT_GROUPS" /bin/bash -lc 'echo LOGIN_SUCCESSFUL; echo TERMINAL_READY; umask 0002; if [ -n "${'$'}OPERIT_GID" ]; then chown 0:"${'$'}OPERIT_GID" /root 2>/dev/null || true; chmod 2775 /root 2>/dev/null || true; fi; eval "${'$'}COMMAND_TO_EXEC"'
+        "${'$'}BIN/busybox" chroot "${'$'}UBUNTU_PATH" /usr/bin/env -i HOME=/root TERM=xterm-256color LANG=en_US.UTF-8 PATH=/root/laner/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin "COMMAND_TO_EXEC=${'$'}COMMAND_TO_EXEC" "OPERIT_UID=${'$'}OPERIT_UID" "OPERIT_GID=${'$'}OPERIT_GID" "OPERIT_GROUPS=${'$'}OPERIT_GROUPS" /bin/bash -lc 'echo LOGIN_SUCCESSFUL; echo TERMINAL_READY; umask 0002; if [ -n "${'$'}OPERIT_GID" ]; then chown 0:"${'$'}OPERIT_GID" /root 2>/dev/null || true; chmod 2775 /root 2>/dev/null || true; fi; eval "${'$'}COMMAND_TO_EXEC"'
         ret=${'$'}?
         cleanup_mounts
         exit ${'$'}ret
@@ -1701,7 +1814,7 @@ $prootBindSetup
                 HOME=/root \
                 TERM=xterm-256color \
                 LANG=en_US.UTF-8 \
-                PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                PATH=/root/laner/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                 COMMAND_TO_EXEC="${'$'}COMMAND_TO_EXEC" \
                 /bin/bash -lc 'echo LOGIN_SUCCESSFUL; echo TERMINAL_READY; eval "${'$'}COMMAND_TO_EXEC"'
           else
@@ -1714,7 +1827,7 @@ $prootBindSetup
                 HOME=/root \
                 TERM=xterm-256color \
                 LANG=en_US.UTF-8 \
-                PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+                PATH=/root/laner/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
                 COMMAND_TO_EXEC="${'$'}COMMAND_TO_EXEC" \
                 /bin/bash -lc 'echo LOGIN_SUCCESSFUL; echo TERMINAL_READY; eval "${'$'}COMMAND_TO_EXEC"'
           fi
@@ -1739,18 +1852,24 @@ $prootBindSetup
         return """
         $common
         $installUbuntu
+        $installAiLimbsAssets
         $configureSources
         $fixPermissions
         $loginUbuntu
         $sshShell
         clear_lines
         start_shell(){
+          DEV_ENV_MODE="${'$'}{1:-skip}"
           install_ubuntu
           configure_sources
           fix_permissions
           sleep 1
           bump_progress
-          login_ubuntu
+          if [ "${'$'}DEV_ENV_MODE" = "prompt" ]; then
+            login_ubuntu '/usr/local/lib/ai-limbs/bootstrap.sh --prompt; exec /bin/bash -il'
+          else
+            login_ubuntu
+          fi
         }
         """.trimIndent()
     }

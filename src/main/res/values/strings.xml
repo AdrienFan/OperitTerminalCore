@@ -261,4 +261,8 @@
     <string name="terminal_accessibility_session_tab">会话“%1$s”</string>
     <string name="terminal_accessibility_current_session_tab">当前会话“%1$s”</string>
     <string name="terminal_accessibility_close_session_tab">关闭会话“%1$s”</string>
+    <string name="standard_dev_env_title">AI Limbs 标准开发环境</string>
+    <string name="standard_dev_env_desc">可选安装 Git、GitHub CLI、Python、Node.js、编译工具和 AI Limbs 开发辅助工具。</string>
+    <string name="standard_dev_env_open_guide">打开安装向导</string>
+    <string name="standard_dev_env_open_failed">无法打开安装向导，请先确认前台 Ubuntu 终端可用。</string>
 </resources> 

@@ -261,4 +261,8 @@
     <string name="terminal_accessibility_session_tab">Session "%1$s"</string>
     <string name="terminal_accessibility_current_session_tab">Current session "%1$s"</string>
     <string name="terminal_accessibility_close_session_tab">Close session "%1$s"</string>
+    <string name="standard_dev_env_title">AI Limbs Standard Development Environment</string>
+    <string name="standard_dev_env_desc">Optionally install Git, GitHub CLI, Python, Node.js, build tools, and AI Limbs development helpers.</string>
+    <string name="standard_dev_env_open_guide">Open install guide</string>
+    <string name="standard_dev_env_open_failed">Unable to open the install guide. Make sure a foreground Ubuntu terminal is available.</string>
 </resources> 

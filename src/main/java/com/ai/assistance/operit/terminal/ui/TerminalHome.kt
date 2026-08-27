@@ -309,9 +309,12 @@ fun TerminalHome(
     val currentPty = remember(env.currentSessionId, env.sessions) {
         env.sessions.find { it.id == env.currentSessionId }?.pty
     }
-    val terminalTabItems = remember(env.sessions) {
-        val closable = env.sessions.size > 1
-        env.sessions.map { session ->
+    val visibleTerminalSessions = remember(env.sessions) {
+        env.sessions.filterNot { it.isBackground }
+    }
+    val terminalTabItems = remember(visibleTerminalSessions) {
+        val closable = visibleTerminalSessions.size > 1
+        visibleTerminalSessions.map { session ->
             TerminalTabRenderItem(
                 id = session.id,
                 title = session.title,
@@ -345,7 +348,7 @@ fun TerminalHome(
         if (sessionId == SHARED_TERMINAL_TAB_ID) {
             sharedTerminalTabOpen = false
             sharedTerminalTabSelected = false
-        } else if (env.sessions.size > 1) {
+        } else if (visibleTerminalSessions.size > 1) {
             sessionToDelete = sessionId
             showDeleteConfirmDialog = true
         }

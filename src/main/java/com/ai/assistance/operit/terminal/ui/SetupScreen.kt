@@ -22,6 +22,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ai.assistance.operit.terminal.TerminalManager
 import com.ai.assistance.operit.terminal.data.PackageManagerType
+import com.ai.assistance.operit.terminal.provider.type.TerminalType
 import com.ai.assistance.operit.terminal.utils.SourceManager
 import com.ai.assistance.operit.terminal.utils.SSHConfigManager
 import kotlinx.coroutines.CompletableDeferred
@@ -33,6 +34,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeoutOrNull
 import java.util.UUID
 import android.util.Log
+import android.widget.Toast
 import androidx.compose.ui.platform.LocalContext
 import kotlinx.coroutines.flow.collect
 
@@ -155,7 +157,7 @@ fun SetupScreen(
     DisposableEffect(terminalManager) {
         val job = coroutineScope.launch {
             try {
-                val session = terminalManager.createNewSession("setup-check")
+                val session = terminalManager.createBackgroundSession("setup-check")
                 checkSessionId = session.id
                 Log.d("SetupScreen", "Created check session: ${session.id}")
             } catch (e: Exception) {
@@ -206,6 +208,7 @@ fun SetupScreen(
         }
     }
 
+    var standardEnvironmentLaunching by remember { mutableStateOf(false) }
     var showSetupDialog by remember { mutableStateOf(false) }
     val commandsToRun = remember { mutableStateOf<List<String>>(emptyList()) }
 
@@ -304,6 +307,57 @@ fun SetupScreen(
                             lineHeight = 16.sp
                         )
                     }
+                }
+            }
+        }
+
+        Card(
+            modifier = Modifier.fillMaxWidth().padding(bottom = 16.dp),
+            colors = CardDefaults.cardColors(containerColor = Color(0xFF243247)),
+            shape = RoundedCornerShape(8.dp)
+        ) {
+            Column(modifier = Modifier.padding(16.dp)) {
+                Text(
+                    text = context.getString(com.ai.assistance.operit.terminal.R.string.standard_dev_env_title),
+                    color = Color.White,
+                    fontSize = 16.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = context.getString(com.ai.assistance.operit.terminal.R.string.standard_dev_env_desc),
+                    color = Color.LightGray,
+                    fontSize = 12.sp
+                )
+                Spacer(modifier = Modifier.height(12.dp))
+                Button(
+                    enabled = !standardEnvironmentLaunching,
+                    onClick = {
+                        standardEnvironmentLaunching = true
+                        coroutineScope.launch {
+                            val foreground = terminalManager.terminalState.value.sessions
+                                .firstOrNull { !it.isBackground && it.terminalType == TerminalType.LOCAL }
+                            val prepared = terminalManager.prepareDevelopmentEnvironmentInstaller()
+                            if (foreground != null && prepared) {
+                                terminalManager.switchToSession(foreground.id)
+                                terminalManager.sendCommandToSession(
+                                    foreground.id,
+                                    "/usr/local/lib/ai-limbs/bootstrap.sh --force-prompt"
+                                )
+                                onBack()
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    context.getString(com.ai.assistance.operit.terminal.R.string.standard_dev_env_open_failed),
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            }
+                            standardEnvironmentLaunching = false
+                        }
+                    },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF006400))
+                ) {
+                    Text(context.getString(com.ai.assistance.operit.terminal.R.string.standard_dev_env_open_guide))
                 }
             }
         }

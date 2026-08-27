@@ -33,7 +33,8 @@ import java.util.concurrent.atomic.AtomicLong
  * 可见终端继续走 PTY，不可见执行走后台复用 shell。
  */
 class LocalTerminalProvider(
-    private val context: Context
+    private val context: Context,
+    private val shouldOfferDevelopmentEnvironmentPrompt: (String) -> Boolean = { false }
 ) : TerminalProvider {
 
     private data class HiddenExecShell(
@@ -88,7 +89,9 @@ class LocalTerminalProvider(
     override suspend fun startSession(sessionId: String): Result<Pair<TerminalSession, Pty>> {
         return withContext(Dispatchers.IO) {
             try {
-                val command = buildVisibleSessionCommand()
+                val command = buildVisibleSessionCommand(
+                    shouldOfferDevelopmentEnvironmentPrompt(sessionId)
+                )
                 val env = buildEnvironment()
 
                 Log.d(TAG, "Starting local terminal session with command: ${command.joinToString(" ")}")
@@ -518,9 +521,10 @@ class LocalTerminalProvider(
         }
     }
 
-    private fun buildVisibleSessionCommand(): Array<String> {
+    private fun buildVisibleSessionCommand(showDevelopmentPrompt: Boolean): Array<String> {
         val bash = File(binDir, "bash").absolutePath
-        val startScript = "source \$HOME/common.sh && start_shell"
+        val mode = if (showDevelopmentPrompt) "prompt" else "skip"
+        val startScript = "source \$HOME/common.sh && start_shell $mode"
         return arrayOf(bash, "-c", startScript)
     }
 

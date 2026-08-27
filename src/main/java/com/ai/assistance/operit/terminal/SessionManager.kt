@@ -27,11 +27,12 @@ class SessionManager(private val terminalManager: TerminalManager) {
     fun createNewSession(
         title: String? = null,
         terminalType: TerminalType,
-        select: Boolean = true
+        select: Boolean = true,
+        isBackground: Boolean = false
     ): TerminalSessionData {
         lateinit var newSession: TerminalSessionData
         _state.update { currentState ->
-            val sessionCount = currentState.sessions.size + 1
+            val sessionCount = currentState.sessions.count { !it.isBackground } + 1
             val defaultTitle = when (terminalType) {
                 TerminalType.LOCAL -> "Ubuntu $sessionCount"
                 TerminalType.SSH -> "SSH $sessionCount"
@@ -39,11 +40,12 @@ class SessionManager(private val terminalManager: TerminalManager) {
             }
             newSession = TerminalSessionData(
                 title = title ?: defaultTitle,
-                terminalType = terminalType
+                terminalType = terminalType,
+                isBackground = isBackground
             )
             currentState.copy(
                 sessions = currentState.sessions + newSession,
-                currentSessionId = if (select) newSession.id else currentState.currentSessionId
+                currentSessionId = if (select && !isBackground) newSession.id else currentState.currentSessionId
             )
         }
         
@@ -92,7 +94,7 @@ class SessionManager(private val terminalManager: TerminalManager) {
             
             val updatedSessions = currentState.sessions.filter { it.id != sessionId }
             val newCurrentSessionId = if (currentState.currentSessionId == sessionId) {
-                updatedSessions.firstOrNull()?.id
+                updatedSessions.firstOrNull { !it.isBackground }?.id
             } else {
                 currentState.currentSessionId
             }
