@@ -14,7 +14,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Iterable
 
-VERSION = "1.0.0"
+VERSION = "1.0.1"
 KNOWN_ROOTS = (Path("/root/laner/bin"), Path("/root/laner/tools"))
 SAFE_VERSION_PROBE = {
     "git", "gh", "git-lfs", "curl", "wget", "jq", "rg", "fd",
@@ -429,17 +429,19 @@ def node24_ok(record: Record) -> bool:
         return False
     text = record.version.lower()
     return bool(re.search(r"(?:^|\D)v?24(?:\.|\D)", text))
-def doctor_result() -> dict:
+def doctor_result(deep: bool = False) -> dict:
     groups: dict[str, list[dict]] = {}
     ready = True
     for group, names in BASELINE_GROUPS.items():
         items: list[dict] = []
         for name in names:
-            record = command_record(name)
+            record = command_record(name) if deep else quick_command_record(name)
             ok = record.available
             requirement = "available"
             if name == "node":
                 requirement = "Node.js 24.x"
+                if record.available and not record.version:
+                    record.version = probe_version(name, record.executable)
                 ok = node24_ok(record)
             ready = ready and ok
             item = record.as_dict()
@@ -604,6 +606,7 @@ def build_parser() -> argparse.ArgumentParser:
     add_json_flag(listing)
 
     doctor = sub.add_parser("doctor", help="检查 AI Limbs 标准开发环境是否完整")
+    doctor.add_argument("--deep", action="store_true", help="同时查询 dpkg 包归属、版本和架构；较慢")
     add_json_flag(doctor)
 
     sources = sub.add_parser("sources", help="查看当前软件源与初始化器首选源")
@@ -636,7 +639,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.command == "doctor":
-        result = doctor_result()
+        result = doctor_result(args.deep)
         print_doctor(result, args.json)
         return 0 if result["ready"] else 2
 
