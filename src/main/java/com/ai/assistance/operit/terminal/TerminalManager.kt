@@ -1244,6 +1244,7 @@ class TerminalManager private constructor(
                 "ai_limbs_bootstrap.sh",
                 "ai_limbs_installer.sh",
                 "ail-tool.py",
+                "laner-net.py",
                 "ail-status.sh",
                 "ail-preflight.sh",
                 "ail-cloud-build.sh",
@@ -1640,6 +1641,7 @@ EOF
           echo "AI_LIMBS_PREFERRED_NPM_SOURCE='${npmSource.url}'" >> "${'$'}AI_STATE_DIR/bootstrap-sources.env"
 
           "${'$'}BIN/busybox" cp "${'$'}HOME/ail-tool.py" "${'$'}LANER_BIN/ail-tool"
+          "${'$'}BIN/busybox" cp "${'$'}HOME/laner-net.py" "${'$'}LANER_BIN/laner-net"
           "${'$'}BIN/busybox" cp "${'$'}HOME/ail-status.sh" "${'$'}LANER_BIN/ail-status"
           "${'$'}BIN/busybox" cp "${'$'}HOME/ail-preflight.sh" "${'$'}LANER_BIN/ail-preflight"
           "${'$'}BIN/busybox" cp "${'$'}HOME/ail-cloud-build.sh" "${'$'}LANER_BIN/ail-cloud-build"
